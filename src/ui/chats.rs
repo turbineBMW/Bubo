@@ -1,6 +1,7 @@
 //! Conversation list + message thread + composer.
 mod spam;
 
+use super::cursor::{MAX_DURATION_MS, SmoothCursor};
 use super::state::{Conv, Media, Msg, Reaction, fmt_time};
 use crate::gm::client::Client;
 use crate::gm::events::Event;
@@ -64,6 +65,8 @@ pub struct ChatsView {
     avatars: Rc<RefCell<HashMap<String, Option<gtk4::gdk::Texture>>>>,
     thread_title: adw::WindowTitle,
     entry: sourceview5::View,
+    /// Smooth cursor glide and trail overlay for the composer.
+    cursor: Rc<SmoothCursor>,
     /// Spell checking for the composer's buffer: underlines, plus suggestions in its context menu.
     spelling: libspelling::TextBufferAdapter,
     emoji_btn: gtk4::Button,
@@ -198,6 +201,7 @@ impl ChatsView {
             .margin_start(10).margin_top(7).can_target(false).css_classes(["dim-label"]).build();
         let overlay = gtk4::Overlay::builder().child(&entry).build();
         overlay.add_overlay(&placeholder);
+        let cursor = SmoothCursor::new(&entry, &overlay, &settings.borrow());
         let entry_scroll = gtk4::ScrolledWindow::builder().child(&overlay).hscrollbar_policy(gtk4::PolicyType::Never)
             .propagate_natural_height(true).max_content_height(160).hexpand(true).css_classes(["bubo-entry-frame"]).build();
         let pl = placeholder.clone();
@@ -263,7 +267,7 @@ impl ChatsView {
         ");
         gtk4::style_context_add_provider_for_display(&gtk4::gdk::Display::default().unwrap(), &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
-        let v = Self { widget, win: win.clone(), client, events, on_session_expired: RefCell::new(None), st: Rc::default(), list, thread, thread_scroll, scroll_target: Cell::new(ScrollTarget::Free), scroll_queued: Cell::new(false), media_cache: Rc::default(), avatars: Rc::default(), thread_title, entry, spelling, emoji_btn, send, attach, gif_btn, toast, banner, away: Cell::new(false), side_stack, content_stack, composer,
+        let v = Self { widget, win: win.clone(), client, events, on_session_expired: RefCell::new(None), st: Rc::default(), list, thread, thread_scroll, scroll_target: Cell::new(ScrollTarget::Free), scroll_queued: Cell::new(false), media_cache: Rc::default(), avatars: Rc::default(), thread_title, entry, cursor, spelling, emoji_btn, send, attach, gif_btn, toast, banner, away: Cell::new(false), side_stack, content_stack, composer,
             pending_box, pending: RefCell::default(), settings, notifier: crate::notify::Notifier::new(), new_chat, contacts: Rc::default(), spam: spam::Screen::new() };
         v
     }
@@ -816,13 +820,18 @@ impl ChatsView {
         b.text(&b.start_iter(), &b.end_iter(), false).to_string()
     }
 
+    fn clear_entry(&self) {
+        self.entry.buffer().set_text("");
+        self.cursor.snap();
+    }
+
     fn send_current(self: &Rc<Self>) {
         let text = self.entry_text();
         let has_pending = !self.pending.borrow().is_empty();
         if text.trim().is_empty() && !has_pending { return; }
         let conv = { let st = self.st.borrow(); st.current.as_ref().and_then(|id| st.convs.iter().find(|c| &c.id == id).cloned()) };
         let Some(conv) = conv else { return };
-        self.entry.buffer().set_text("");
+        self.clear_entry();
         if has_pending { self.send_pending(conv, text); return; }
         let c = self.client.clone();
         let (tx, rx) = async_channel::bounded(1);
@@ -949,7 +958,7 @@ impl ChatsView {
         self.toast.add_toast(adw::Toast::new("Sending GIF…"));
         let (tx, rx) = async_channel::bounded(1);
         let (c, cid, pid, caption, url) = (self.client.clone(), conv.id.clone(), conv.default_outgoing_id.clone(), self.entry_text(), gif.url.clone());
-        self.entry.buffer().set_text("");
+        self.clear_entry();
         crate::rt::spawn(async move {
             let r = async {
                 let data = crate::gif::download(&url).await?;
@@ -1115,7 +1124,7 @@ impl ChatsView {
                 };
                 let _ = tx.send(r).await;
             });
-            me.entry.buffer().set_text("");
+            me.clear_entry();
             let me2 = me.clone();
             glib::spawn_future_local(async move {
                 match rx.recv().await {
@@ -1386,6 +1395,62 @@ impl ChatsView {
         let spelling = self.spelling.clone();
         spell.connect_active_notify(move |row| spelling.set_enabled(row.is_active()));
         composing.add(&spell);
+        let smooth_row = adw::SwitchRow::builder()
+            .title("Smooth cursor")
+            .subtitle("The cursor glides to where it moves")
+            .active(self.settings.borrow().cursor_smooth)
+            .build();
+        let trail_row = adw::SwitchRow::builder()
+            .title("Cursor trail")
+            .subtitle("A fading trail follows the cursor when it jumps")
+            .active(self.settings.borrow().cursor_trail)
+            .build();
+        let anim_adj = gtk4::Adjustment::new(
+            self.settings.borrow().cursor_animation_ms as f64,
+            0.0,
+            MAX_DURATION_MS as f64,
+            10.0,
+            50.0,
+            0.0,
+        );
+        let anim_row = adw::SpinRow::builder()
+            .title("Cursor animation (ms)")
+            .adjustment(&anim_adj)
+            .digits(0)
+            .sensitive(self.settings.borrow().cursor_smooth || self.settings.borrow().cursor_trail)
+            .build();
+        {
+            let (me, anim_row) = (self.clone(), anim_row.clone());
+            smooth_row.connect_active_notify(move |row| {
+                let mut s = me.settings.borrow_mut();
+                s.cursor_smooth = row.is_active();
+                s.save();
+                anim_row.set_sensitive(s.cursor_smooth || s.cursor_trail);
+                me.cursor.apply_settings(&s);
+            });
+        }
+        {
+            let (me, anim_row) = (self.clone(), anim_row.clone());
+            trail_row.connect_active_notify(move |row| {
+                let mut s = me.settings.borrow_mut();
+                s.cursor_trail = row.is_active();
+                s.save();
+                anim_row.set_sensitive(s.cursor_smooth || s.cursor_trail);
+                me.cursor.apply_settings(&s);
+            });
+        }
+        {
+            let me = self.clone();
+            anim_adj.connect_value_changed(move |a| {
+                let mut s = me.settings.borrow_mut();
+                s.cursor_animation_ms = (a.value().round() as u32).min(MAX_DURATION_MS);
+                s.save();
+                me.cursor.apply_settings(&s);
+            });
+        }
+        composing.add(&smooth_row);
+        composing.add(&trail_row);
+        composing.add(&anim_row);
         page.add(&composing);
         let gifs = adw::PreferencesGroup::builder().title("GIFs")
             .description("GIF search uses KLIPY. Get a free API key at partner.klipy.com and paste it here.").build();

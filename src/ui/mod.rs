@@ -1,6 +1,7 @@
 //! libadwaita UI. All state lives on the GTK thread; the protocol client runs on tokio
 //! and reports back through an async-channel drained by a glib-local future.
 mod chats;
+mod cursor;
 mod login;
 pub(crate) mod state;
 

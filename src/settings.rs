@@ -72,13 +72,20 @@ pub struct Settings {
     pub transparent_sidebar: bool,
     /// How opaque that background is, from 0 (clear) to 1 (solid).
     pub sidebar_opacity: f32,
+    /// The composer cursor glides to its new position instead of jumping there.
+    pub cursor_smooth: bool,
+    /// The composer cursor leaves a fading trail when it jumps further than one character.
+    pub cursor_trail: bool,
+    /// How long the cursor glide and trail last, in milliseconds (0 disables both).
+    pub cursor_animation_ms: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self { notification_sound: Sound::default(), follow_omarchy_theme: true, spell_check: true, run_in_background: false, start_at_login: false, background_notice_shown: false, klipy_api_key: String::new(),
             spam_filter: SpamFilter::Off, spam_checker: SpamChecker::Claude, spam_context: String::new(),
-            transparent_sidebar: false, sidebar_opacity: 0.8 }
+            transparent_sidebar: false, sidebar_opacity: 0.8,
+            cursor_smooth: false, cursor_trail: false, cursor_animation_ms: 150 }
     }
 }
 
@@ -177,5 +184,20 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"spam_filter":"archive","spam_checker":"codex"}"#).unwrap();
         assert_eq!((s.spam_filter, s.spam_checker), (SpamFilter::Archive, SpamChecker::Codex));
         assert!(serde_json::to_string(&s).unwrap().contains(r#""spam_filter":"archive","spam_checker":"codex""#));
+    }
+
+    #[test]
+    fn cursor_animation_defaults_and_round_trip() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.cursor_smooth);
+        assert!(!s.cursor_trail);
+        assert_eq!(s.cursor_animation_ms, 150);
+
+        let custom = Settings { cursor_smooth: true, cursor_trail: true, cursor_animation_ms: 220, ..s };
+        let saved = serde_json::to_string(&custom).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.cursor_smooth);
+        assert!(loaded.cursor_trail);
+        assert_eq!(loaded.cursor_animation_ms, 220);
     }
 }
