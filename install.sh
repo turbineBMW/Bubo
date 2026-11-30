@@ -11,7 +11,11 @@ if command -v pacman >/dev/null; then
   missing=$(pacman -T "${deps[@]}" || true)
   if [ -n "$missing" ]; then
     echo "installing missing packages: $missing"
-    sudo pacman -S --needed $missing
+    if [ ! -t 0 ] && [ -n "${SUDO_ASKPASS:-}" ]; then
+      ASKPASS_REASON="Install missing packages required to build Bubo" sudo -A pacman -S --needed $missing
+    else
+      sudo pacman -S --needed $missing
+    fi
   fi
 else
   echo "not Arch: make sure these (or your distro's equivalents) are installed: ${deps[*]}"

@@ -9,6 +9,7 @@ mod rt;
 mod sidebar;
 mod spam;
 mod ui;
+mod update;
 
 use adw::prelude::*;
 use gm::proto::client::list_conversations_request::Folder;
@@ -47,8 +48,12 @@ fn main() -> anyhow::Result<()> {
         }
         // With "Run in background" on, closing the window no longer quits.
         let quit = gtk4::gio::SimpleAction::new("quit", None);
-        let a = app.clone();
-        quit.connect_activate(move |_, _| a.quit());
+        let a = app.downgrade();
+        quit.connect_activate(move |_, _| {
+            if let Some(a) = a.upgrade() {
+                a.quit();
+            }
+        });
         app.add_action(&quit);
         app.set_accels_for_action("app.quit", &["<Control>q"]);
     });
@@ -58,6 +63,14 @@ fn main() -> anyhow::Result<()> {
         ui::build(app, start_hidden.replace(false));
     });
     app.run_with_args::<&str>(&[]);
+    drop(app);
+    if let Some(binary) = update::take_restart() {
+        use std::os::unix::process::CommandExt as _;
+        tracing::info!("restarting into {}", binary.display());
+        let err = std::process::Command::new(&binary).exec();
+        tracing::error!("could not restart into {}: {err}", binary.display());
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -72,7 +85,10 @@ fn init_logging() {
     let file_layer = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f))
         .with_filter(tracing_subscriber::EnvFilter::new("bubo=debug")));
     tracing_subscriber::registry().with(stderr).with(file_layer).init();
-    tracing::info!("bubo {} starting", env!("CARGO_PKG_VERSION"));
+    match update::short_sha() {
+        Some(sha) => tracing::info!("bubo {} ({sha}) starting", env!("CARGO_PKG_VERSION")),
+        None => tracing::info!("bubo {} starting", env!("CARGO_PKG_VERSION")),
+    }
 }
 
 /// `bubo pair` — headless: prints a QR code to the terminal; scan it with Messages → Device pairing.

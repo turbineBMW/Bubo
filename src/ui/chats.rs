@@ -90,6 +90,11 @@ pub struct ChatsView {
     notifier: Option<Rc<crate::notify::Notifier>>,
     /// The "+" in the sidebar header that opens the new-conversation picker.
     new_chat: gtk4::Button,
+    /// Shown in the sidebar header next to the menu when GitHub's `main` is ahead of this binary.
+    update_btn: gtk4::Button,
+    available_update: RefCell<Option<crate::update::Update>>,
+    /// Commit SHA already installed in this session so the button stays hidden until a newer one lands.
+    installed_update_sha: RefCell<Option<String>>,
     /// The phone's address book, fetched on first use of the picker and kept for the session.
     contacts: Rc<RefCell<Option<Rc<Vec<ContactEntry>>>>>,
     /// Repaint hook for an open new-conversation picker when follow-up contact thumbnails arrive.
@@ -168,6 +173,12 @@ impl ChatsView {
         menu.append(Some("Unpair phone"), Some("app.unpair"));
         menu.append(Some("Quit"), Some("app.quit"));
         side_header.pack_end(&gtk4::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build());
+        let update_btn = gtk4::Button::builder()
+            .icon_name("software-update-available-symbolic")
+            .css_classes(["bubo-update-btn"])
+            .visible(false)
+            .build();
+        side_header.pack_end(&update_btn);
         let new_chat = gtk4::Button::builder().icon_name("list-add-symbolic").tooltip_text("New conversation").build();
         side_header.pack_start(&new_chat);
         let side_empty = adw::StatusPage::builder().icon_name("chat-message-new-symbolic").title("No conversations").description("Messages from your phone will show up here.").build();
@@ -268,13 +279,16 @@ impl ChatsView {
                           min-width: 8px; min-height: 8px; padding: 2px; font-size: 0.65em; font-weight: bold;
                           border: 2px solid var(--window-bg-color); margin: -2px; }
             .navigation-sidebar row:selected .bubo-badge { border-color: transparent; }
+            .bubo-update-btn { color: var(--accent-color); }
+            .bubo-update-log { border-radius: 10px; border: 1px solid color-mix(in srgb, currentColor var(--border-opacity), transparent); background: alpha(currentColor, 0.05); }
+            .bubo-update-log textview, .bubo-update-log textview text { background: transparent; }
         ");
         gtk4::style_context_add_provider_for_display(&gtk4::gdk::Display::default().unwrap(), &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
         let phone_id = client.phone_id();
         if let Some(root) = avatars_root() { prune_stale_avatar_caches(&root, phone_id.as_deref()); }
         let v = Self { widget, win: win.clone(), client, events, on_session_expired: RefCell::new(None), st: Rc::default(), list, thread, thread_scroll, scroll_target: Cell::new(ScrollTarget::Free), scroll_queued: Cell::new(false), media_cache: Rc::default(), avatars: Rc::default(), phone_id, thread_title, entry, cursor, spelling, emoji_btn, send, attach, gif_btn, toast, banner, away: Cell::new(false), side_stack, content_stack, composer,
-            pending_box, pending: RefCell::default(), settings, notifier: crate::notify::Notifier::new(), new_chat, contacts: Rc::default(), contact_picker_paint: RefCell::new(None), spam: spam::Screen::new() };
+            pending_box, pending: RefCell::default(), settings, notifier: crate::notify::Notifier::new(), new_chat, update_btn, available_update: RefCell::new(None), installed_update_sha: RefCell::new(None), contacts: Rc::default(), contact_picker_paint: RefCell::new(None), spam: spam::Screen::new() };
         v
     }
 
@@ -311,6 +325,8 @@ impl ChatsView {
         if let Some(app) = self.win.application() { app.add_action(&prefs); }
         let me = self.clone();
         self.new_chat.connect_clicked(move |_| me.show_new_chat());
+        let me = self.clone();
+        self.update_btn.connect_clicked(move |_| me.open_update_modal());
         // right-click menu actions (the popover itself is attached per row in `conv_row`)
         let group = gtk4::gio::SimpleActionGroup::new();
         let delete = gtk4::gio::SimpleAction::new("delete", Some(glib::VariantTy::STRING));
@@ -391,12 +407,66 @@ impl ChatsView {
             let c = me.client.clone();
             crate::rt::spawn(async move { c.reclaim_active_session().await; });
         });
-        // initial load + event pump
+        // initial load + event pump + periodic update check
         self.reload_conversations();
+        self.start_update_check();
         let me = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(ev) = me.events.recv().await { me.handle(ev); }
         });
+    }
+
+    fn start_update_check(self: &Rc<Self>) {
+        let Some(target) = crate::update::Target::detect() else { return };
+        let (tx, rx) = async_channel::bounded::<anyhow::Result<Option<crate::update::Update>>>(1);
+        crate::rt::spawn(async move {
+            tokio::time::sleep(crate::update::FIRST_CHECK).await;
+            loop {
+                let result = crate::update::check(&target).await;
+                if tx.send(result).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(crate::update::CHECK_EVERY).await;
+            }
+        });
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            while let Ok(result) = rx.recv().await {
+                let Some(me) = me.upgrade() else { return };
+                // Only update state on a clean answer; a transient network failure keeps whatever we last knew.
+                if let Ok(found) = result {
+                    let installed = me.installed_update_sha.borrow().clone();
+                    let next = found.filter(|u| installed.as_deref() != Some(u.remote_sha.as_str()));
+                    if *me.available_update.borrow() != next {
+                        me.update_btn.set_tooltip_text(next.as_ref().map(|u| u.tooltip()).as_deref());
+                        me.update_btn.set_visible(next.is_some());
+                        *me.available_update.borrow_mut() = next;
+                    }
+                }
+            }
+        });
+    }
+
+    fn open_update_modal(self: &Rc<Self>) {
+        let Some(update) = self.available_update.borrow().clone() else { return };
+        let repo = crate::update::Target::detect()
+            .map(|t| t.repo)
+            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let me = Rc::downgrade(self);
+        super::update::present(&self.win, repo, update, move |sha| {
+            if let Some(me) = me.upgrade() {
+                me.mark_update_installed(sha);
+            }
+        });
+    }
+
+    fn mark_update_installed(&self, sha: String) {
+        *self.installed_update_sha.borrow_mut() = Some(sha.clone());
+        if self.available_update.borrow().as_ref().is_some_and(|u| u.remote_sha == sha) {
+            *self.available_update.borrow_mut() = None;
+            self.update_btn.set_visible(false);
+            self.update_btn.set_tooltip_text(None);
+        }
     }
 
     fn reload_conversations(self: &Rc<Self>) {
