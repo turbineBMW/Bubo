@@ -67,6 +67,13 @@ impl AuthData {
         Ok(())
     }
     pub fn is_paired(&self) -> bool { self.browser.is_some() && !self.tachyon_token.is_empty() && (!self.is_google() || self.pairing_id.is_some()) }
+    /// Stable identifier for the phone this pairing belongs to: its Tachyon registration id
+    /// under Google-account pairing (where `mobile.source_id` is the shared Google email), or
+    /// its device source id under QR pairing.
+    pub fn phone_id(&self) -> Option<&str> {
+        self.dest_reg_id.as_deref().filter(|s| !s.is_empty())
+            .or_else(|| self.mobile.as_ref().map(|m| m.source_id.as_str()).filter(|s| !s.is_empty()))
+    }
     pub fn is_google(&self) -> bool { self.dest_reg_id.is_some() }
     pub fn has_cookies(&self) -> bool { self.cookies.contains_key("SAPISID") }
     pub fn network(&self) -> &'static str { if self.is_google() { GOOGLE_NETWORK } else { "" } }
@@ -98,3 +105,24 @@ impl AuthData {
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_id_distinguishes_phones_on_same_google_account() {
+        let mut a = AuthData::new();
+        assert_eq!(a.phone_id(), None);
+        a.mobile = Some(DeviceJson { user_id: 16, source_id: "user@example.com".into(), network: GOOGLE_NETWORK.into() });
+        a.dest_reg_id = Some("96acc1dd-2c6b-4bdd-85ed-bf43241b3206".into());
+        assert_eq!(a.phone_id(), Some("96acc1dd-2c6b-4bdd-85ed-bf43241b3206"));
+    }
+
+    #[test]
+    fn phone_id_falls_back_to_mobile_source_id_for_qr_pairing() {
+        let mut a = AuthData::new();
+        a.mobile = Some(DeviceJson { user_id: 1, source_id: "qr-phone-123".into(), network: QR_NETWORK.into() });
+        assert_eq!(a.phone_id(), Some("qr-phone-123"));
+    }
+}
