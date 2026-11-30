@@ -4,6 +4,7 @@ mod chats;
 mod cursor;
 mod login;
 pub(crate) mod state;
+mod update;
 
 use crate::gm;
 use adw::prelude::*;
