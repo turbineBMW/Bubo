@@ -190,6 +190,7 @@ async fn cli_unpair() -> anyhow::Result<()> {
     let auth = gm::auth::AuthData::load()?.ok_or_else(|| anyhow::anyhow!("not paired"))?;
     let (client, _) = gm::client::Client::new(auth)?;
     client.unpair().await?;
+    ui::clear_avatar_cache();
     std::fs::remove_file(gm::auth::path())?;
     println!("unpaired");
     Ok(())

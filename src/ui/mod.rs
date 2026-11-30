@@ -193,10 +193,13 @@ fn repair(win: &adw::ApplicationWindow, stack: &gtk4::Stack, client: &std::sync:
     start_pairing(win, stack, auth);
 }
 
+pub fn clear_avatar_cache() { chats::clear_avatar_cache(); }
+
 /// The user unpaired: forget everything — pairing, Google cookies, the WebView's sign-in — and
 /// start from the sign-in page like a fresh install.
 fn reset(win: &adw::ApplicationWindow, stack: &gtk4::Stack, client: &std::sync::Arc<gm::client::Client>) {
     client.disconnect();
+    chats::clear_avatar_cache();
     if let Err(e) = std::fs::remove_file(gm::auth::path()) { if e.kind() != std::io::ErrorKind::NotFound { tracing::warn!("removing auth: {e:#}"); } }
     for p in ["chats", "fatal", "connecting"] { drop_page(stack, p); }
     let spinner = adw::StatusPage::builder().title("Signing out…").build();
