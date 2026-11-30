@@ -1,5 +1,5 @@
 //! Events the client pushes to the app.
-use crate::gm::proto::{conversations, events, settings};
+use crate::gm::proto::{client, conversations, events, settings};
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -23,4 +23,6 @@ pub enum Event {
     Typing(events::TypingData),
     Alert(events::AlertType),
     Settings(settings::Settings),
+    /// Additional frames of a multi-part `GetParticipantsThumbnail` / `GetContactsThumbnail` reply.
+    Thumbnails { contacts: bool, thumbs: client::GetThumbnailResponse },
 }

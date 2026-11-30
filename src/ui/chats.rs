@@ -62,6 +62,8 @@ pub struct ChatsView {
     /// Contact photos keyed by participant id. `None` records a participant the phone has no
     /// photo for, so we don't ask again every reload.
     avatars: Rc<RefCell<HashMap<String, Option<gtk4::gdk::Texture>>>>,
+    /// Identifies the paired phone so on-disk avatar caches stay scoped to its local ids.
+    phone_id: Option<String>,
     thread_title: adw::WindowTitle,
     entry: sourceview5::View,
     /// Spell checking for the composer's buffer: underlines, plus suggestions in its context menu.
@@ -87,6 +89,8 @@ pub struct ChatsView {
     new_chat: gtk4::Button,
     /// The phone's address book, fetched on first use of the picker and kept for the session.
     contacts: Rc<RefCell<Option<Rc<Vec<ContactEntry>>>>>,
+    /// Repaint hook for an open new-conversation picker when follow-up contact thumbnails arrive.
+    contact_picker_paint: RefCell<Option<Rc<dyn Fn()>>>,
     spam: spam::Screen,
 }
 
@@ -263,8 +267,10 @@ impl ChatsView {
         ");
         gtk4::style_context_add_provider_for_display(&gtk4::gdk::Display::default().unwrap(), &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
-        let v = Self { widget, win: win.clone(), client, events, on_session_expired: RefCell::new(None), st: Rc::default(), list, thread, thread_scroll, scroll_target: Cell::new(ScrollTarget::Free), scroll_queued: Cell::new(false), media_cache: Rc::default(), avatars: Rc::default(), thread_title, entry, spelling, emoji_btn, send, attach, gif_btn, toast, banner, away: Cell::new(false), side_stack, content_stack, composer,
-            pending_box, pending: RefCell::default(), settings, notifier: crate::notify::Notifier::new(), new_chat, contacts: Rc::default(), spam: spam::Screen::new() };
+        let phone_id = client.phone_id();
+        if let Some(root) = avatars_root() { prune_stale_avatar_caches(&root, phone_id.as_deref()); }
+        let v = Self { widget, win: win.clone(), client, events, on_session_expired: RefCell::new(None), st: Rc::default(), list, thread, thread_scroll, scroll_target: Cell::new(ScrollTarget::Free), scroll_queued: Cell::new(false), media_cache: Rc::default(), avatars: Rc::default(), phone_id, thread_title, entry, spelling, emoji_btn, send, attach, gif_btn, toast, banner, away: Cell::new(false), side_stack, content_stack, composer,
+            pending_box, pending: RefCell::default(), settings, notifier: crate::notify::Notifier::new(), new_chat, contacts: Rc::default(), contact_picker_paint: RefCell::new(None), spam: spam::Screen::new() };
         v
     }
 
@@ -439,6 +445,12 @@ impl ChatsView {
                     self.thread_title.set_subtitle(if t.r#type == 1 { "typing…" } else { "" });
                 }
             }
+            Event::Thumbnails { contacts, thumbs } => {
+                if self.apply_thumbnails(contacts, thumbs) {
+                    if contacts { if let Some(p) = self.contact_picker_paint.borrow().as_ref() { p(); } }
+                    else { self.refresh_avatars_in_place(); }
+                }
+            }
             _ => {}
         }
     }
@@ -532,7 +544,7 @@ impl ChatsView {
             let mut cache = self.avatars.borrow_mut();
             for p in ids {
                 if p.is_empty() || cache.contains_key(&p) || wanted.contains(&p) { continue; }
-                match load_cached_avatar(&p) {
+                match load_cached_avatar(self.phone_id.as_deref(), &p) {
                     Some(tex) => { cache.insert(p, Some(tex)); }
                     None => wanted.push(p),
                 }
@@ -545,35 +557,43 @@ impl ChatsView {
         for p in &wanted { pending.insert(p.clone(), None); } // mark in-flight; overwritten on reply
         drop(pending);
         let c = self.client.clone();
-        let (tx, rx) = async_channel::bounded(1);
+        let (tx, rx) = async_channel::unbounded();
         crate::rt::spawn(async move {
-            let mut out = Vec::new();
             for chunk in wanted.chunks(40) {
                 let r = if contacts {
                     let raw: Vec<String> = chunk.iter().map(|k| k.trim_start_matches("contact:").to_string()).collect();
-                    c.contact_thumbnails(&raw).await.map(|r| GetThumbnailResponse { thumbnail: r.thumbnail.into_iter().map(|mut t| { t.identifier = contact_key(&t.identifier); t }).collect() })
+                    c.contact_thumbnails(&raw).await
                 } else { c.participant_thumbnails(chunk).await };
                 match r {
-                    Ok(r) => out.extend(r.thumbnail.into_iter().map(|t| (t.identifier, t.data.map(|d| d.image_buffer).unwrap_or_default()))),
+                    Ok(r) if !r.thumbnail.is_empty() => { let _ = tx.send(r).await; }
+                    Ok(_) => {}
                     Err(e) => tracing::warn!("participant thumbnails: {e:#}"),
                 }
             }
-            let _ = tx.send(out).await;
         });
         let me = self.clone();
         glib::spawn_future_local(async move {
-            let Ok(thumbs) = rx.recv().await else { return };
-            let mut any = false;
-            for (id, bytes) in thumbs {
-                if bytes.is_empty() { continue; }
-                tracing::debug!("avatar {id}: {} bytes, head {:02x?}", bytes.len(), &bytes[..bytes.len().min(4)]);
-                match gtk4::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)) {
-                    Ok(tex) => { store_cached_avatar(&id, &bytes); me.avatars.borrow_mut().insert(id, Some(tex)); any = true; }
-                    Err(e) => tracing::warn!("avatar {id}: undecodable image: {e}"),
-                }
+            while let Ok(thumbs) = rx.recv().await {
+                if me.apply_thumbnails(contacts, thumbs) { on_done(); }
             }
-            if any { on_done(); }
         });
+    }
+
+    /// Decode thumbnails from a phone response, persist them in the per-phone disk cache, and
+    /// insert them into the in-memory avatar map. Returns true if any photo was decoded.
+    fn apply_thumbnails(&self, contacts: bool, thumbs: GetThumbnailResponse) -> bool {
+        let mut any = false;
+        for t in thumbs.thumbnail {
+            let bytes = t.data.map(|d| d.image_buffer).unwrap_or_default();
+            if bytes.is_empty() { continue; }
+            let id = if contacts { contact_key(&t.identifier) } else { t.identifier };
+            tracing::debug!("avatar {id}: {} bytes, head {:02x?}", bytes.len(), &bytes[..bytes.len().min(4)]);
+            match gtk4::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)) {
+                Ok(tex) => { store_cached_avatar(self.phone_id.as_deref(), &id, &bytes); self.avatars.borrow_mut().insert(id, Some(tex)); any = true; }
+                Err(e) => tracing::warn!("avatar {id}: undecodable image: {e}"),
+            }
+        }
+        any
     }
 
     /// Swap in resolved photos on existing rows without rebuilding the list (keeps selection/scroll).
@@ -1246,6 +1266,11 @@ impl ChatsView {
                 if let Some(av) = find_avatar(row.upcast_ref()) { av.set_custom_image(Some(tex)); }
             }
         });
+        *self.contact_picker_paint.borrow_mut() = Some(paint.clone());
+        {
+            let me = Rc::downgrade(self);
+            dialog.connect_closed(move |_| { if let Some(me) = me.upgrade() { *me.contact_picker_paint.borrow_mut() = None; } });
+        }
         let (me_w, l, p) = (Rc::downgrade(self), list.clone(), paint.clone());
         let fill_inner = fill;
         let fill: Rc<dyn Fn(&str)> = Rc::new(move |q: &str| {
@@ -2107,22 +2132,59 @@ impl ChatsView {
     }
 }
 
-fn avatar_cache_path(participant_id: &str) -> Option<std::path::PathBuf> {
-    // Participant ids are opaque strings; hash them so they're safe filenames.
+/// How long an on-disk contact photo is reused before asking the phone again.
+const AVATAR_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+fn hash_key(s: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    participant_id.hash(&mut h);
-    let dir = directories::ProjectDirs::from("dev", "turbinebmw", "bubo")?.cache_dir().join("avatars");
-    Some(dir.join(format!("{:016x}", h.finish())))
+    s.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
-fn load_cached_avatar(participant_id: &str) -> Option<gtk4::gdk::Texture> {
-    let bytes = std::fs::read(avatar_cache_path(participant_id)?).ok()?;
+fn avatars_root() -> Option<std::path::PathBuf> {
+    Some(directories::ProjectDirs::from("dev", "turbinebmw", "bubo")?.cache_dir().join("avatars"))
+}
+
+fn avatar_cache_path_in(root: &std::path::Path, phone_id: &str, participant_id: &str) -> std::path::PathBuf {
+    // Participant and contact ids are phone-local SQLite row ids, so scope them by phone.
+    root.join(hash_key(phone_id)).join(hash_key(participant_id))
+}
+
+fn avatar_cache_path(phone_id: Option<&str>, participant_id: &str) -> Option<std::path::PathBuf> {
+    let phone_id = phone_id.filter(|s| !s.is_empty())?;
+    Some(avatar_cache_path_in(&avatars_root()?, phone_id, participant_id))
+}
+
+/// Remove cached avatars belonging to any other phone (as well as legacy unscoped flat files).
+fn prune_stale_avatar_caches(root: &std::path::Path, current_phone_id: Option<&str>) {
+    let keep = current_phone_id.filter(|s| !s.is_empty()).map(hash_key);
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for entry in rd.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && keep.as_deref().is_some_and(|k| entry.file_name() == k) { continue; }
+        let path = entry.path();
+        let _ = if is_dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+    }
+}
+
+pub(crate) fn clear_avatar_cache() {
+    if let Some(root) = avatars_root() { let _ = std::fs::remove_dir_all(root); }
+}
+
+fn load_cached_avatar(phone_id: Option<&str>, participant_id: &str) -> Option<gtk4::gdk::Texture> {
+    let path = avatar_cache_path(phone_id, participant_id)?;
+    let expired = std::fs::metadata(&path).ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > AVATAR_MAX_AGE);
+    if expired { return None; }
+    let bytes = std::fs::read(path).ok()?;
     gtk4::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)).ok()
 }
 
-fn store_cached_avatar(participant_id: &str, bytes: &[u8]) {
-    let Some(p) = avatar_cache_path(participant_id) else { return };
+fn store_cached_avatar(phone_id: Option<&str>, participant_id: &str, bytes: &[u8]) {
+    let Some(p) = avatar_cache_path(phone_id, participant_id) else { return };
     if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
     let _ = std::fs::write(p, bytes);
 }
@@ -2172,4 +2234,41 @@ fn save_download(md: &Media, bytes: &[u8]) -> anyhow::Result<std::path::PathBuf>
     while path.exists() { path = dir.join(format!("{stem} ({n}){ext}")); n += 1; }
     std::fs::write(&path, bytes)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_cache_is_scoped_per_phone() {
+        let root = std::path::Path::new("/tmp/bubo-avatars-test");
+        let a = avatar_cache_path_in(root, "phone-old", "16");
+        let b = avatar_cache_path_in(root, "phone-new", "16");
+        assert_ne!(a, b);
+        assert_ne!(a.parent(), b.parent());
+        assert_eq!(avatar_cache_path(None, "16"), None);
+        assert_eq!(avatar_cache_path(Some(""), "16"), None);
+    }
+
+    #[test]
+    fn prune_removes_legacy_flat_files_and_other_phones() {
+        let root = std::env::temp_dir().join(format!("bubo-avatar-prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = root.join(hash_key("16"));
+        std::fs::write(&legacy, b"old-flat").unwrap();
+        let old_phone = avatar_cache_path_in(&root, "phone-old", "16");
+        std::fs::create_dir_all(old_phone.parent().unwrap()).unwrap();
+        std::fs::write(&old_phone, b"old-phone").unwrap();
+        let cur_phone = avatar_cache_path_in(&root, "phone-new", "16");
+        std::fs::create_dir_all(cur_phone.parent().unwrap()).unwrap();
+        std::fs::write(&cur_phone, b"new-phone").unwrap();
+
+        prune_stale_avatar_caches(&root, Some("phone-new"));
+
+        assert!(!legacy.exists());
+        assert!(!old_phone.parent().unwrap().exists());
+        assert!(cur_phone.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

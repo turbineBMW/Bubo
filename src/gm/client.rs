@@ -121,6 +121,7 @@ impl Client {
     }
     fn token(&self) -> Vec<u8> { self.auth.lock().unwrap().tachyon_token.clone() }
     pub fn is_paired(&self) -> bool { self.auth.lock().unwrap().is_paired() }
+    pub fn phone_id(&self) -> Option<String> { self.auth.lock().unwrap().phone_id().map(str::to_owned) }
     pub(crate) fn save_auth(&self) { if let Err(e) = self.auth.lock().unwrap().save() { tracing::error!("saving auth: {e:#}"); } }
 
     // ───────────────────────────── pairing ─────────────────────────────
@@ -371,6 +372,20 @@ impl Client {
 
     fn handle_update(&self, mut msg: Incoming) {
         if self.skip_count.load(Ordering::SeqCst) > 0 { self.skip_count.fetch_sub(1, Ordering::SeqCst); msg.is_old = true; }
+        if matches!(msg.action(), ActionType::GetParticipantsThumbnail | ActionType::GetContactsThumbnail) {
+            // Large thumbnail batches arrive split across multiple frames sharing the same
+            // request id; the first satisfies the RPC waiter and subsequent frames land here.
+            if !msg.is_old && let Some(dec) = &msg.decrypted {
+                match GetThumbnailResponse::decode(dec.as_slice()) {
+                    Ok(thumbs) if !thumbs.thumbnail.is_empty() => {
+                        self.emit(Event::Thumbnails { contacts: msg.action() == ActionType::GetContactsThumbnail, thumbs });
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("follow-up {:?} decode: {e}", msg.action()),
+                }
+            }
+            return;
+        }
         if msg.action() != ActionType::GetUpdates { tracing::debug!(action = ?msg.action(), "unsolicited response"); return; }
         if msg.decrypted.is_none() && msg.message.as_ref().map(|m| m.unencrypted_data == [0x72, 0x00]).unwrap_or(false) {
             tracing::info!("phone reports this pairing expired; re-pairing needed");
@@ -590,13 +605,17 @@ impl Client {
         let req = TypingUpdateRequest { data: Some(typing_update_request::Data { conversation_id: conversation_id.into(), typing }), sim_payload: None };
         self.send_rpc(ActionType::TypingUpdates, Some(req), SendOpts { expect_response: false, ..Default::default() }).await.map(|_| ())
     }
+    async fn call_thumbnails(&self, action: ActionType, ids: &[String]) -> Result<GetThumbnailResponse> {
+        let inc = self.send_rpc(action, Some(GetThumbnailRequest { identifiers: ids.to_vec() }), SendOpts::default()).await?.ok_or_else(|| anyhow!("no response"))?;
+        decode_thumbnails(&inc).with_context(|| format!("decoding {action:?} response"))
+    }
     pub async fn participant_thumbnails(&self, ids: &[String]) -> Result<GetThumbnailResponse> {
-        self.call(ActionType::GetParticipantsThumbnail, GetThumbnailRequest { identifiers: ids.to_vec() }, false).await
+        self.call_thumbnails(ActionType::GetParticipantsThumbnail, ids).await
     }
     /// Photos for address-book entries, keyed by `Contact.contact_id` (a different namespace
     /// from participant ids — the phone answers the two from different tables).
     pub async fn contact_thumbnails(&self, contact_ids: &[String]) -> Result<GetThumbnailResponse> {
-        self.call(ActionType::GetContactsThumbnail, GetThumbnailRequest { identifiers: contact_ids.to_vec() }, false).await
+        self.call_thumbnails(ActionType::GetContactsThumbnail, contact_ids).await
     }
     pub async fn list_contacts(&self) -> Result<ListContactsResponse> {
         self.call(ActionType::ListContacts, ListContactsRequest { i1: 1, i2: 350, i3: 50 }, false).await
@@ -792,6 +811,55 @@ mod reaction_tests {
         assert_eq!(reaction_data("🦉").unicode, "🦉");
         assert_eq!(reaction_emoji(&conversations::ReactionData { unicode: String::new(), r#type: T::Laugh as i32, custom_emoji: None }), "😂");
     }
+
+    #[test]
+    fn followup_thumbnail_frames_emit_events_and_empty_frame_decodes_empty() {
+        let (client, rx) = Client::new(AuthData::new()).unwrap();
+        let make_frame = |action: ActionType, decrypted: Option<Vec<u8>>| Incoming {
+            response_id: "r1".into(),
+            route: BugleRoute::DataEvent,
+            is_old: false,
+            pair: None,
+            message: Some(RpcMessageData { session_id: "req-1".into(), action: action as i32, ..Default::default() }),
+            decrypted,
+        };
+        // Empty payload (no photos in chunk) decodes cleanly instead of failing.
+        let empty = make_frame(ActionType::GetParticipantsThumbnail, None);
+        assert!(decode_thumbnails(&empty).unwrap().thumbnail.is_empty());
+
+        // Follow-up participant thumbnail frame (after the RPC waiter was popped by frame 1) is emitted.
+        let payload = GetThumbnailResponse {
+            thumbnail: vec![get_thumbnail_response::Thumbnail {
+                identifier: "42".into(),
+                data: Some(ThumbnailData { image_buffer: vec![0x89, b'P', b'N', b'G'], ..Default::default() }),
+            }],
+        };
+        client.handle_update(make_frame(ActionType::GetParticipantsThumbnail, Some(payload.encode_to_vec())));
+        match rx.try_recv().unwrap() {
+            Event::Thumbnails { contacts, thumbs } => {
+                assert!(!contacts);
+                assert_eq!(thumbs.thumbnail.len(), 1);
+                assert_eq!(thumbs.thumbnail[0].identifier, "42");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Follow-up contact thumbnail frame marks `contacts = true`.
+        client.handle_update(make_frame(ActionType::GetContactsThumbnail, Some(payload.encode_to_vec())));
+        match rx.try_recv().unwrap() {
+            Event::Thumbnails { contacts, .. } => assert!(contacts),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+}
+
+/// Decode a thumbnail RPC frame; an empty `GetThumbnailResponse` encodes to zero bytes, so the
+/// phone omits `encryptedData` when none of the requested ids have photos.
+fn decode_thumbnails(inc: &Incoming) -> Result<GetThumbnailResponse> {
+    if inc.decrypted.is_none() && inc.message.as_ref().is_none_or(|m| m.unencrypted_data.is_empty()) {
+        return Ok(GetThumbnailResponse::default());
+    }
+    inc.decode()
 }
 
 /// The (media id, key) of `m`'s media part with this action id, once the phone has uploaded it.
