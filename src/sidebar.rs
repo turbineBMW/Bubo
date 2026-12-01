@@ -13,6 +13,12 @@
 //! which clears the window background so the desktop shows through. Everything
 //! else that was painted by that background is painted again here, so only the
 //! sidebar turns translucent.
+//!
+//! While the system's power profile is power-saver (see `power`), the sidebar
+//! is drawn opaque, exactly as with the setting off: the desktop drops its
+//! blur then, and a see-through sidebar without blur looks broken. The
+//! settings themselves are left alone, so it turns see-through again when the
+//! profile changes back.
 use adw::prelude::*;
 use gtk4::{self as gtk, gio};
 use std::cell::{Cell, RefCell};
@@ -58,6 +64,8 @@ thread_local! {
     static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     /// The opacity now in force: 1 while the setting is off.
     static CURRENT: Cell<f32> = const { Cell::new(1.0) };
+    /// The system is in its power-saver profile.
+    static POWER_SAVER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Install once during application startup. Above the Omarchy provider
@@ -73,9 +81,19 @@ pub fn install(display: &gtk::gdk::Display) {
     apply();
 }
 
-/// The opacity the settings ask for: 1 when the sidebar isn't transparent.
-pub fn opacity(transparent: bool, opacity: f32) -> f32 {
-    if transparent { opacity.clamp(0.0, 1.0) } else { 1.0 }
+/// The opacity the settings ask for: 1 when the sidebar isn't transparent,
+/// or while the system saves power.
+pub fn opacity(transparent: bool, opacity: f32, power_saver: bool) -> f32 {
+    if transparent && !power_saver { opacity.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+/// The system entered or left power-saver: draw the sidebar opaque, or as
+/// the settings say again.
+pub fn set_power_saver(on: bool) {
+    if POWER_SAVER.with(|cell| cell.replace(on)) != on {
+        tracing::debug!("power-saver {}: sidebar follows", if on { "on" } else { "off" });
+        apply();
+    }
 }
 
 /// Bring the stylesheet and the main window in line with the settings.
@@ -83,7 +101,11 @@ pub fn apply() {
     let current = {
         let settings = crate::settings::shared();
         let settings = settings.borrow();
-        opacity(settings.transparent_sidebar, settings.sidebar_opacity)
+        opacity(
+            settings.transparent_sidebar,
+            settings.sidebar_opacity,
+            POWER_SAVER.with(Cell::get),
+        )
     };
     CURRENT.with(|cell| cell.set(current));
     PROVIDER.with(|cell| {
@@ -217,9 +239,20 @@ mod tests {
     #[test]
     fn the_stylesheet_states_the_setting() {
         assert_eq!(opacity_in(&css(0.8)), Some(0.8));
-        assert_eq!(opacity(true, 0.8), 0.8);
-        assert_eq!(opacity(false, 0.3), 1.0);
-        assert_eq!(opacity(true, 1.5), 1.0);
+        assert_eq!(opacity(true, 0.8, false), 0.8);
+        assert_eq!(opacity(false, 0.3, false), 1.0);
+        assert_eq!(opacity(true, 1.5, false), 1.0);
+    }
+
+    /// Power-saver draws the sidebar opaque whatever the settings say, and
+    /// leaving it brings back exactly what they say.
+    #[test]
+    fn power_saver_overrides_the_setting() {
+        assert_eq!(opacity(true, 0.6, true), 1.0);
+        assert_eq!(opacity(true, 0.0, true), 1.0);
+        assert_eq!(opacity(false, 0.6, true), 1.0);
+        assert_eq!(opacity(true, 0.6, false), 0.6);
+        assert_eq!(opacity(false, 0.6, false), 1.0);
     }
 
     /// The stylesheet parses, and the split view names its panes the way it
