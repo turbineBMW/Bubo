@@ -4,6 +4,7 @@ mod gif;
 mod gm;
 mod notify;
 mod omarchy;
+mod power;
 mod settings;
 mod rt;
 mod sidebar;
@@ -46,6 +47,8 @@ fn main() -> anyhow::Result<()> {
             sidebar::install(&display);
             omarchy::install(&display);
         }
+        // Opaque sidebar while the system saves power (see `sidebar`).
+        power::watch(sidebar::set_power_saver);
         // With "Run in background" on, closing the window no longer quits.
         let quit = gtk4::gio::SimpleAction::new("quit", None);
         let a = app.downgrade();

@@ -66,6 +66,10 @@ opaque. The setting is Bubo's own, so it works without Omarchy and no theme can
 change it. (A theme's `--bubo-sidebar-opacity` used to set this; the first launch
 of this version carries that value over into the setting.)
 
+While the system's power profile is **power-saver** (power-profiles-daemon), the
+sidebar is drawn opaque, as if the setting were off, and turns see-through again
+when the profile changes. The setting itself isn't touched.
+
 ## Spam filter
 
 **Preferences → Spam filter** screens texts from unknown numbers, such as political campaign
