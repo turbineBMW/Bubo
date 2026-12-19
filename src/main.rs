@@ -6,6 +6,7 @@ mod notify;
 mod omarchy;
 mod power;
 mod settings;
+mod storage;
 mod rt;
 mod sidebar;
 mod spam;
@@ -84,6 +85,10 @@ fn init_logging() {
         .with_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "bubo=info".parse().unwrap()));
     let dir = directories::ProjectDirs::from("dev", "turbinebmw", "bubo").map(|d| d.cache_dir().to_path_buf()).unwrap();
     let _ = std::fs::create_dir_all(&dir);
+    let log = dir.join("bubo.log");
+    if log.metadata().is_ok_and(|m| m.len() >= 5 * 1024 * 1024) {
+        let _ = std::fs::rename(&log, dir.join("bubo.log.1"));
+    }
     let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("bubo.log")).ok();
     let file_layer = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f))
         .with_filter(tracing_subscriber::EnvFilter::new("bubo=debug")));

@@ -201,7 +201,7 @@ pub fn clear_avatar_cache() { chats::clear_avatar_cache(); }
 fn reset(win: &adw::ApplicationWindow, stack: &gtk4::Stack, client: &std::sync::Arc<gm::client::Client>) {
     client.disconnect();
     chats::clear_avatar_cache();
-    if let Err(e) = std::fs::remove_file(gm::auth::path()) { if e.kind() != std::io::ErrorKind::NotFound { tracing::warn!("removing auth: {e:#}"); } }
+    if let Err(e) = std::fs::remove_file(gm::auth::path()) && e.kind() != std::io::ErrorKind::NotFound { tracing::warn!("removing auth: {e:#}"); }
     for p in ["chats", "fatal", "connecting"] { drop_page(stack, p); }
     let spinner = adw::StatusPage::builder().title("Signing out…").build();
     spinner.set_child(Some(&adw::Spinner::new()));

@@ -186,7 +186,7 @@ impl ChatsView {
             let _ = tx.send(c.set_archived(&id2, true).await).await;
         });
         rx.recv().await.unwrap_or_else(|_| Err(anyhow::anyhow!("the connection closed")))?;
-        self.remove_conv(id);
+        if let Some(c) = self.st.borrow_mut().convs.iter_mut().find(|c| c.id == id) { c.archived = true; c.unread = false; }
         self.rebuild_list();
         Ok(())
     }

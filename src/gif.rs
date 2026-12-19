@@ -36,7 +36,7 @@ struct Response {
 }
 
 #[derive(serde::Deserialize)]
-struct Data { data: Vec<Item> }
+struct Data { data: Vec<Item>, #[serde(default)] has_next: bool }
 
 #[derive(serde::Deserialize)]
 struct Item {
@@ -87,9 +87,9 @@ fn error_message(errors: &serde_json::Value) -> Option<String> {
 }
 
 /// Search GIFs; `page` is zero-based.
-pub async fn search(api_key: &str, query: &str, page: u32) -> Result<Vec<Gif>> {
+pub async fn search(api_key: &str, query: &str, page: u32) -> Result<(Vec<Gif>, bool)> {
     let query = query.trim();
-    if query.is_empty() { return Ok(vec![]); }
+    if query.is_empty() { return Ok((vec![],false)); }
     let api_key = api_key.trim();
     if api_key.is_empty() { return Err(anyhow!("Add a free KLIPY API key in Preferences to search GIFs")); }
     let resp = http().get(format!("{API}/{api_key}/gifs/search"))
@@ -102,7 +102,7 @@ pub async fn search(api_key: &str, query: &str, page: u32) -> Result<Vec<Gif>> {
         let msg = body.errors.as_ref().and_then(error_message).unwrap_or_else(|| format!("HTTP {status}"));
         return Err(anyhow!("KLIPY: {msg}"));
     }
-    Ok(body.data.map(|d| d.data.iter().filter_map(Item::to_gif).collect()).unwrap_or_default())
+    Ok(body.data.map(|d| (d.data.iter().filter_map(Item::to_gif).collect(), d.has_next)).unwrap_or_default())
 }
 
 fn history_path() -> Option<PathBuf> {
@@ -127,7 +127,7 @@ pub fn remember(gif: &Gif) {
     let mut list = history();
     push_recent(&mut list, gif);
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    if let Err(e) = serde_json::to_vec(&list).map_err(anyhow::Error::from).and_then(|b| std::fs::write(&path, b).map_err(Into::into)) {
+    if let Err(e) = serde_json::to_vec(&list).map_err(anyhow::Error::from).and_then(|b| crate::storage::write_private(&path, &b).map_err(Into::into)) {
         tracing::warn!("saving GIF history: {e:#}");
     }
 }
@@ -135,16 +135,41 @@ pub fn remember(gif: &Gif) {
 /// Download a GIF's bytes, checking that it actually is one.
 pub async fn download(url: &str) -> Result<Vec<u8>> {
     let resp = http().get(url).send().await?.error_for_status()?;
-    if let Some(len) = resp.content_length() && len as usize > MAX_BYTES { return Err(anyhow!("GIF is too large to send ({} MB)", len / 1024 / 1024)); }
-    let bytes = resp.bytes().await?;
-    if bytes.len() > MAX_BYTES { return Err(anyhow!("GIF is too large to send")); }
+    let bytes = bounded(resp,MAX_BYTES).await?;
     if !bytes.starts_with(b"GIF8") { return Err(anyhow!("that link is not a GIF")); }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Fetch a grid preview or still (any image format).
 pub async fn thumbnail(url: &str) -> Result<Vec<u8>> {
-    Ok(http().get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(5);
+    let _slot = SLOTS.acquire().await?;
+    bounded(http().get(url).send().await?.error_for_status()?, 2 * 1024 * 1024).await
+}
+
+async fn bounded(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(resp.content_length().is_none_or(|n| n <= max as u64), "GIF is too large");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(chunk.len() <= max - bytes.len(), "GIF is too large");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+pub fn favorites() -> Vec<Gif> {
+    history_path().and_then(|p| std::fs::read(p.with_file_name("gif-favorites.json")).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn favorite(gif: &Gif, add: bool) -> Result<()> {
+    let path = history_path().context("no data directory")?.with_file_name("gif-favorites.json");
+    let mut list = favorites();
+    list.retain(|g| g.url != gif.url);
+    if add { list.insert(0,gif.clone()); }
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    crate::storage::write_private(&path,&serde_json::to_vec(&list)?)?;
+    Ok(())
 }
 
 #[cfg(test)]

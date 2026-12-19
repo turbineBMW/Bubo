@@ -82,7 +82,7 @@ impl PairingSession {
         let Some(generic_public_key::PublicKey::EcP256PublicKey(k)) = si.public_key.and_then(|p| p.public_key) else { bail!("server key is not P-256") };
         let strip = |v: &[u8]| -> Result<[u8; 32]> {
             let v = if v.len() == 33 { if v[0] != 0 { bail!("bad coordinate prefix") } &v[1..] } else { v };
-            Ok(<[u8; 32]>::try_from(v).map_err(|_| anyhow!("coordinate length {}", v.len()))?)
+            <[u8; 32]>::try_from(v).map_err(|_| anyhow!("coordinate length {}", v.len()))
         };
         let (x, y) = (strip(&k.x)?, strip(&k.y)?);
         let server_pk = PublicKey::from_sec1_bytes(&[&[4u8][..], &x, &y].concat()).context("server public key")?;
@@ -159,7 +159,7 @@ impl Client {
         let mut primaries: Vec<(String, u64, i64)> = dd.unknown_items2.iter().filter(|d| d.unknown_int4 == 1).map(|d| (d.dest_or_source_uuid.clone(), d.unknown_big_int7, 0)).collect();
         for d in &dd.unknown_items3 { if let Some(p) = primaries.iter_mut().find(|p| p.0 == d.dest_or_source_uuid) { p.2 = d.unknown_timestamp_microseconds; } }
         if primaries.is_empty() { bail!("no phone found on this Google account — is Messages signed in on the phone?"); }
-        primaries.sort_by(|a, b| b.2.cmp(&a.2));
+        primaries.sort_by_key(|p| std::cmp::Reverse(p.2));
         if primaries.len() > 1 { tracing::warn!(?primaries, "multiple primary devices; using most recently seen"); }
         let (reg_id, unknown_int, _) = primaries.remove(0);
         tracing::info!(%reg_id, n_primaries = primaries.len() + 1, "pairing target");

@@ -56,14 +56,18 @@ impl AuthData {
     /// expired the session starts from.
     pub fn for_repair(&self) -> Self { let mut a = Self::new(); a.cookies = self.cookies.clone(); a }
     pub fn load() -> Result<Option<Self>> {
-        match std::fs::read(path()) { Ok(b) => Ok(Some(serde_json::from_slice(&b)?)), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(e.into()) }
+        match std::fs::read(path()) { Ok(b) => {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path(), std::fs::Permissions::from_mode(0o600))?;
+            let auth: Self = serde_json::from_slice(&b)?;
+            anyhow::ensure!(auth.request_crypto.aes_key.len() == 32 && auth.request_crypto.hmac_key.len() == 32, "invalid session key length");
+            Ok(Some(auth))
+        }, Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(e.into()) }
     }
     pub fn save(&self) -> Result<()> {
         let p = path();
         std::fs::create_dir_all(p.parent().unwrap())?;
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, p)?;
+        crate::storage::write_private(&p, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
     pub fn is_paired(&self) -> bool { self.browser.is_some() && !self.tachyon_token.is_empty() && (!self.is_google() || self.pairing_id.is_some()) }
@@ -89,7 +93,7 @@ impl AuthData {
     }
     pub fn absorb_set_cookies<'a>(&mut self, headers: impl Iterator<Item = &'a str>) {
         for h in headers {
-            if let Some((kv, _)) = h.split_once(';') { if let Some((k, v)) = kv.split_once('=') { if self.cookies.contains_key(k.trim()) || !self.cookies.is_empty() { self.cookies.insert(k.trim().into(), v.trim().into()); } } }
+            if let Some((kv, _)) = h.split_once(';') && let Some((k, v)) = kv.split_once('=') && (self.cookies.contains_key(k.trim()) || !self.cookies.is_empty()) { self.cookies.insert(k.trim().into(), v.trim().into()); }
         }
     }
     pub fn browser_device(&self) -> Option<Device> { self.browser.as_ref().map(Into::into) }

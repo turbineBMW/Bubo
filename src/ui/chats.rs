@@ -1,5 +1,12 @@
 //! Conversation list + message thread + composer.
 mod spam;
+mod outbox;
+mod picker;
+mod presentation;
+mod navigation;
+use navigation::{Navigation, MediaCache};
+use outbox::{Draft, Part};
+use super::state::Delivery;
 
 use super::cursor::{MAX_DURATION_MS, SmoothCursor};
 use super::state::{Conv, Media, Msg, Reaction, fmt_time};
@@ -51,6 +58,7 @@ pub struct ChatsView {
     /// Set by the app: tears this view down and re-runs the emoji pairing.
     on_session_expired: RefCell<Option<Box<dyn Fn()>>>,
     st: Rc<RefCell<State>>,
+    nav: Navigation,
     list: gtk4::ListBox,
     thread: gtk4::ListBox,
     thread_scroll: gtk4::ScrolledWindow,
@@ -59,7 +67,7 @@ pub struct ChatsView {
     /// A frame callback is queued to apply `scroll_target`.
     scroll_queued: Cell<bool>,
     /// Full-resolution media bytes keyed by attachment id, so re-rendering a thread never refetches.
-    media_cache: Rc<RefCell<HashMap<String, Rc<Vec<u8>>>>>,
+    media_cache: Rc<RefCell<MediaCache>>,
     /// Contact photos keyed by participant id. `None` records a participant the phone has no
     /// photo for, so we don't ask again every reload.
     avatars: Rc<RefCell<HashMap<String, Option<gtk4::gdk::Texture>>>>,
@@ -86,6 +94,10 @@ pub struct ChatsView {
     pending_box: gtk4::Box,
     /// Attachments staged by pasting, sent with the next message.
     pending: RefCell<Vec<Pending>>,
+    drafts: RefCell<HashMap<String, Draft>>,
+    outgoing: RefCell<HashMap<String, Part>>,
+    restoring: Cell<bool>,
+    staging: RefCell<HashMap<String,usize>>,
     settings: Rc<RefCell<crate::settings::Settings>>,
     notifier: Option<Rc<crate::notify::Notifier>>,
     /// The "+" in the sidebar header that opens the new-conversation picker.
@@ -104,6 +116,7 @@ pub struct ChatsView {
 
 /// A file waiting in the composer tray until the next send.
 struct Pending {
+    gif: Option<crate::gif::Gif>,
     data: Vec<u8>,
     name: String,
     mime: String,
@@ -167,7 +180,8 @@ impl ChatsView {
         // ── sidebar ──
         let list = gtk4::ListBox::builder().selection_mode(gtk4::SelectionMode::Single).css_classes(["navigation-sidebar", "bubo-convs"]).build();
         let side_scroll = gtk4::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk4::PolicyType::Never).vexpand(true).build();
-        let side_header = adw::HeaderBar::builder().title_widget(&adw::WindowTitle::new("Bubo", "")).build();
+        let nav = Navigation::new();
+        let side_header = adw::HeaderBar::builder().title_widget(&nav.title).build();
         let menu = gtk4::gio::Menu::new();
         menu.append(Some("Preferences"), Some("app.preferences"));
         menu.append(Some("Unpair phone"), Some("app.unpair"));
@@ -185,6 +199,8 @@ impl ChatsView {
         let side_stack = stack(&[("loading", &loading_page("Loading conversations…")), ("empty", side_empty.upcast_ref()), ("list", side_scroll.upcast_ref())]);
         let side = adw::ToolbarView::new();
         side.add_top_bar(&side_header);
+        side.add_top_bar(&nav.filters);
+        side.add_bottom_bar(&nav.more);
         side.set_content(Some(&side_stack));
         let sidebar = adw::NavigationPage::builder().title("Chats").child(&side).build();
 
@@ -224,7 +240,7 @@ impl ChatsView {
         let emoji_btn = gtk4::Button::builder().icon_name("emoji-people-symbolic").css_classes(["circular"]).tooltip_text("Insert emoji").valign(gtk4::Align::End).build();
         let send = gtk4::Button::builder().icon_name("mail-send-symbolic").css_classes(["suggested-action", "circular"]).valign(gtk4::Align::End).tooltip_text("Send (Enter)").build();
         let attach = gtk4::Button::builder().icon_name("mail-attachment-symbolic").css_classes(["circular"]).tooltip_text("Attach a file").valign(gtk4::Align::End).build();
-        let gif_btn = gtk4::Button::builder().label("GIF").css_classes(["circular", "bubo-gif-btn"]).tooltip_text("Send a GIF").valign(gtk4::Align::End).build();
+        let gif_btn = gtk4::Button::builder().label("GIF").css_classes(["circular", "bubo-gif-btn"]).tooltip_text("Attach a GIF").valign(gtk4::Align::End).build();
         let bar = gtk4::Box::builder().orientation(gtk4::Orientation::Horizontal).spacing(6).build();
         bar.append(&attach); bar.append(&gif_btn); bar.append(&emoji_btn); bar.append(&entry_scroll); bar.append(&send);
         let pending_box = gtk4::Box::builder().orientation(gtk4::Orientation::Horizontal).spacing(6).visible(false).build();
@@ -235,7 +251,7 @@ impl ChatsView {
         let content_empty = adw::StatusPage::builder().icon_name("user-available-symbolic").title("Select a conversation").description("Pick a chat from the list to start messaging.").build();
         let content_stack = stack(&[("empty", content_empty.upcast_ref()), ("loading", &loading_page("Loading messages…")), ("thread", thread_scroll.upcast_ref())]);
         let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        content_box.append(&banner); content_box.append(&content_stack); content_box.append(&composer);
+        content_box.append(&banner); content_box.append(&nav.find); content_box.append(&content_stack); content_box.append(&composer);
         let content = adw::ToolbarView::new();
         content.add_top_bar(&adw::HeaderBar::builder().title_widget(&thread_title).build());
         content.set_content(Some(&content_box));
@@ -244,52 +260,19 @@ impl ChatsView {
 
         let widget = adw::NavigationSplitView::builder().sidebar(&sidebar).content(&content_page).min_sidebar_width(260.0).max_sidebar_width(360.0).build();
 
-        let css = gtk4::CssProvider::new();
-        css.load_from_string("
-            .bubo-bubble { padding: 8px 12px; border-radius: 16px; }
-            .bubo-me { background: var(--accent-bg-color); color: var(--accent-fg-color); }
-            .bubo-them { background: alpha(currentColor, 0.08); }
-            .bubo-image { border-radius: 16px; }
-            .bubo-viewer { background: black; }
-            .bubo-video-poster { background: alpha(currentColor, 0.15); }
-            .bubo-play { padding: 14px; border-radius: 999px; }
-            .bubo-blur { filter: blur(14px); }
-            .bubo-entry-frame { border-radius: 18px; border: 1px solid color-mix(in srgb, currentColor var(--border-opacity), transparent); background: alpha(currentColor, 0.05); }
-            .bubo-entry-frame:focus-within { border-color: var(--accent-bg-color); }
-            .bubo-entry, .bubo-entry text { background: transparent; }
-            /* the scrolled window otherwise reserves the scrollbar slider's 40px minimum, so an empty composer would start two lines tall */
-            .bubo-entry-frame scrollbar, .bubo-entry-frame scrollbar slider { min-height: 0; }
-            .bubo-gif-btn { font-size: 0.7em; font-weight: bold; padding: 0 6px; }
-            .bubo-gif-tile { padding: 0; border-radius: 8px; }
-            .bubo-gif-tile picture { border-radius: 8px; }
-            .bubo-pending-tile { border-radius: 10px; }
-            .bubo-pending-remove { margin: 4px; min-width: 22px; min-height: 22px; padding: 0; }
-            .bubo-thread row { background: transparent; border: none; box-shadow: none; padding: 0; margin: 2px 0; }
-            .bubo-meta { font-size: 0.8em; opacity: 0.7; }
-            /* reaction chips straddle the bubble's bottom edge, ringed in the window colour */
-            .bubo-reactions { margin: -10px 10px 0 10px; }
-            .bubo-reaction { min-height: 0; min-width: 0; padding: 1px 7px; border-radius: 999px; font-size: 0.85em;
-                             background: color-mix(in srgb, currentColor 10%, var(--window-bg-color)); border: 2px solid var(--window-bg-color); }
-            .bubo-reaction-mine { background: color-mix(in srgb, var(--accent-bg-color) 35%, var(--window-bg-color)); }
-            .bubo-react-pick { font-size: 1.4em; min-width: 40px; min-height: 40px; padding: 0; }
-            .bubo-react-pick.bubo-reaction-mine { background: alpha(var(--accent-bg-color), 0.35); }
-            .bubo-snippet { opacity: 0.7; }
-            .bubo-convs row { padding: 10px 10px; }
-            .bubo-badge { background: var(--accent-bg-color); color: var(--accent-fg-color); border-radius: 999px;
-                          min-width: 8px; min-height: 8px; padding: 2px; font-size: 0.65em; font-weight: bold;
-                          border: 2px solid var(--window-bg-color); margin: -2px; }
-            .navigation-sidebar row:selected .bubo-badge { border-color: transparent; }
-            .bubo-update-btn { color: var(--accent-color); }
-            .bubo-update-log { border-radius: 10px; border: 1px solid color-mix(in srgb, currentColor var(--border-opacity), transparent); background: alpha(currentColor, 0.05); }
-            .bubo-update-log textview, .bubo-update-log textview text { background: transparent; }
-        ");
-        gtk4::style_context_add_provider_for_display(&gtk4::gdk::Display::default().unwrap(), &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        thread_local! {
+            static STYLE: () = {
+                let css = gtk4::CssProvider::new();
+                css.load_from_string(include_str!("chats/style.css"));
+                gtk4::style_context_add_provider_for_display(&gtk4::gdk::Display::default().unwrap(), &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            };
+        }
+        STYLE.with(|_| {});
 
         let phone_id = client.phone_id();
         if let Some(root) = avatars_root() { prune_stale_avatar_caches(&root, phone_id.as_deref()); }
-        let v = Self { widget, win: win.clone(), client, events, on_session_expired: RefCell::new(None), st: Rc::default(), list, thread, thread_scroll, scroll_target: Cell::new(ScrollTarget::Free), scroll_queued: Cell::new(false), media_cache: Rc::default(), avatars: Rc::default(), phone_id, thread_title, entry, cursor, spelling, emoji_btn, send, attach, gif_btn, toast, banner, away: Cell::new(false), side_stack, content_stack, composer,
-            pending_box, pending: RefCell::default(), settings, notifier: crate::notify::Notifier::new(), new_chat, update_btn, available_update: RefCell::new(None), installed_update_sha: RefCell::new(None), contacts: Rc::default(), contact_picker_paint: RefCell::new(None), spam: spam::Screen::new() };
-        v
+        Self { nav, widget, win: win.clone(), client, events, on_session_expired: RefCell::new(None), st: Rc::default(), list, thread, thread_scroll, scroll_target: Cell::new(ScrollTarget::Free), scroll_queued: Cell::new(false), media_cache: Rc::default(), avatars: Rc::default(), phone_id, thread_title, entry, cursor, spelling, emoji_btn, send, attach, gif_btn, toast, banner, away: Cell::new(false), side_stack, content_stack, composer,
+            pending_box, pending: RefCell::default(), drafts: Default::default(), outgoing: Default::default(), restoring: Cell::new(false), staging: Default::default(), settings, notifier: crate::notify::Notifier::new(), new_chat, update_btn, available_update: RefCell::new(None), installed_update_sha: RefCell::new(None), contacts: Rc::default(), contact_picker_paint: RefCell::new(None), spam: spam::Screen::new() }
     }
 
     pub fn set_on_session_expired(&self, f: impl Fn() + 'static) { *self.on_session_expired.borrow_mut() = Some(Box::new(f)); }
@@ -316,38 +299,41 @@ impl ChatsView {
         }
         // notification click → focus window and open that conversation
         if let Some(n) = &self.notifier {
-            let me = self.clone();
-            n.set_on_open(move |id, token| { me.focus_window(token); me.jump_to(id); });
+            let me = Rc::downgrade(self);
+            n.set_on_open(move |id, token| { let Some(me) = me.upgrade() else { return }; me.focus_window(token); me.jump_to(id); });
         }
         let prefs = gtk4::gio::SimpleAction::new("preferences", None);
-        let me = self.clone();
-        prefs.connect_activate(move |_, _| me.show_preferences());
+        let me = Rc::downgrade(self);
+        prefs.connect_activate(move |_, _| if let Some(me) = me.upgrade() { me.show_preferences(); });
         if let Some(app) = self.win.application() { app.add_action(&prefs); }
-        let me = self.clone();
-        self.new_chat.connect_clicked(move |_| me.show_new_chat());
-        let me = self.clone();
-        self.update_btn.connect_clicked(move |_| me.open_update_modal());
+        let me = Rc::downgrade(self);
+        self.new_chat.connect_clicked(move |_| if let Some(me) = me.upgrade() { me.show_new_chat(); });
+        let me = Rc::downgrade(self);
+        self.update_btn.connect_clicked(move |_| if let Some(me) = me.upgrade() { me.open_update_modal(); });
         // right-click menu actions (the popover itself is attached per row in `conv_row`)
         let group = gtk4::gio::SimpleActionGroup::new();
         let delete = gtk4::gio::SimpleAction::new("delete", Some(glib::VariantTy::STRING));
-        let me = self.clone();
-        delete.connect_activate(move |_, p| { if let Some(id) = p.and_then(|v| v.get::<String>()) { me.confirm_delete(id); } });
+        let me = Rc::downgrade(self);
+        delete.connect_activate(move |_, p| { let Some(me) = me.upgrade() else { return }; if let Some(id) = p.and_then(|v| v.get::<String>()) { me.confirm_delete(id); } });
         group.add_action(&delete);
+        self.connect_navigation(&group);
         self.list.insert_action_group("conv", Some(&group));
         // selection → open thread
-        let me = self.clone();
-        self.list.connect_row_selected(move |_, row| {
+        let me = Rc::downgrade(self);
+        self.list.connect_row_selected(move |_, row| { let Some(me) = me.upgrade() else { return };
             let Some(row) = row else { return };
-            let id = unsafe { row.data::<String>("conv-id").map(|p| p.as_ref().clone()) }.unwrap_or_default();
+            if me.nav.updating.get() { return; }
+            let Some(id) = me.st.borrow().rows.iter().find(|(_,r)| *r == row).map(|(id,_)| id.clone()) else { return };
             // `rebuild_list` re-selects the open conversation on every update; re-opening it
             // would re-render the thread and snap it to the bottom.
-            if me.st.borrow().current.as_deref() == Some(&id) { me.mark_read(&id); } else { me.open(&id); }
+            if me.st.borrow().current.as_deref() == Some(&id) { me.widget.set_show_content(true); me.mark_read(&id); } else { me.open(&id); }
         });
         // composer
-        let me = self.clone();
+        let me = Rc::downgrade(self);
         // Capture phase: the text view's own handler would otherwise insert the newline first.
         let keys = gtk4::EventControllerKey::builder().propagation_phase(gtk4::PropagationPhase::Capture).build();
         keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(me) = me.upgrade() else { return glib::Propagation::Proceed };
             let enter = matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::ISO_Enter);
             if enter && !state.contains(gtk4::gdk::ModifierType::SHIFT_MASK) { me.send_current(); glib::Propagation::Stop } else { glib::Propagation::Proceed }
         });
@@ -355,8 +341,8 @@ impl ChatsView {
         // Paste with files or an image on the clipboard stages them as attachments, like Messages
         // for Web. Text wins when the clipboard also offers it (a spreadsheet cell copies as an
         // image too), except for a file list, which file managers pair with the paths as text.
-        let me = self.clone();
-        self.entry.connect_paste_clipboard(move |tv| {
+        let me = Rc::downgrade(self);
+        self.entry.connect_paste_clipboard(move |tv| { let Some(me) = me.upgrade() else { return };
             let cb = tv.clipboard();
             let f = cb.formats().union_deserialize_types();
             let files = f.contains_type(gtk4::gdk::FileList::static_type());
@@ -367,19 +353,21 @@ impl ChatsView {
         });
         // The context menu has its own "Check Spelling" toggle, so the adapter is the one place
         // the choice lives; Preferences flips it too, and either way it is saved from here.
-        let me = self.clone();
-        self.spelling.connect_enabled_notify(move |a| {
+        let me = Rc::downgrade(self);
+        self.spelling.connect_enabled_notify(move |a| { let Some(me) = me.upgrade() else { return };
             let mut settings = me.settings.borrow_mut();
             if settings.spell_check != a.is_enabled() { settings.spell_check = a.is_enabled(); settings.save(); }
         });
-        let me = self.clone();
-        self.send.connect_clicked(move |_| me.send_current());
-        let me = self.clone();
-        self.attach.connect_clicked(move |_| me.pick_and_send());
+        let me = Rc::downgrade(self);
+        self.send.connect_clicked(move |_| if let Some(me) = me.upgrade() { me.send_current(); });
+        let me = Rc::downgrade(self);
+        self.attach.connect_clicked(move |_| if let Some(me) = me.upgrade() { me.pick_and_send(); });
         self.build_gif_picker();
         // emoji picker: GTK's own chooser, anchored to the emoji button, inserting at the cursor
         let chooser = gtk4::EmojiChooser::new();
         chooser.set_parent(&self.emoji_btn);
+        let child = chooser.downgrade();
+        self.emoji_btn.connect_destroy(move |_| { if let Some(child) = child.upgrade() { child.unparent(); } });
         let entry = self.entry.clone();
         chooser.connect_emoji_picked(move |_, e| {
             let b = entry.buffer();
@@ -392,10 +380,15 @@ impl ChatsView {
             chooser.popup();
         });
         // typing indicator: notify the phone (throttled) while the user types
-        let me = self.clone();
+        let me = Rc::downgrade(self);
         let last = Rc::new(RefCell::new(std::time::Instant::now() - std::time::Duration::from_secs(10)));
-        self.entry.buffer().connect_changed(move |b| {
-            if b.char_count() == 0 || last.borrow().elapsed() < std::time::Duration::from_secs(4) { return; }
+        self.entry.buffer().connect_changed(move |b| { let Some(me) = me.upgrade() else { return };
+            if me.restoring.get() { return; }
+            if b.char_count() == 0 {
+                if let Some(id) = me.st.borrow().current.clone() { me.stop_typing(id); }
+                return;
+            }
+            if last.borrow().elapsed() < std::time::Duration::from_secs(4) { return; }
             *last.borrow_mut() = std::time::Instant::now();
             if let Some(id) = me.st.borrow().current.clone() { let c = me.client.clone(); crate::rt::spawn(async move { let _ = c.set_typing(&id, true).await; }); }
         });
@@ -407,12 +400,17 @@ impl ChatsView {
             let c = me.client.clone();
             crate::rt::spawn(async move { c.reclaim_active_session().await; });
         });
+        // The event pump owns the view until its page is detached.
+        let events = self.events.clone();
+        self.widget.connect_parent_notify(move |page| {
+            if page.parent().is_none() { events.close(); }
+        });
         // initial load + event pump + periodic update check
         self.reload_conversations();
         self.start_update_check();
         let me = self.clone();
         glib::spawn_future_local(async move {
-            while let Ok(ev) = me.events.recv().await { me.handle(ev); }
+            while let Ok(ev) = me.events.recv().await { if me.events.is_closed() { break; } me.handle(ev); }
         });
     }
 
@@ -470,21 +468,7 @@ impl ChatsView {
     }
 
     fn reload_conversations(self: &Rc<Self>) {
-        let c = self.client.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        crate::rt::spawn(async move { let _ = tx.send(c.list_conversations(50, Folder::Inbox).await).await; });
-        let me = self.clone();
-        glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(r)) => {
-                    for c in &r.conversations { me.upsert_conv(Conv::from_proto(c)); }
-                    me.rebuild_list(); me.fetch_avatars();
-                    for c in &r.conversations { me.screen_backlog(&c.conversation_id); }
-                }
-                Ok(Err(e)) => { me.rebuild_list(); me.toast.add_toast(adw::Toast::new(&format!("Could not load chats: {e:#}"))); }
-                Err(_) => {}
-            }
-        });
+        self.load_page(false, false);
     }
 
     fn handle(self: &Rc<Self>, ev: Event) {
@@ -516,7 +500,15 @@ impl ChatsView {
             Event::Typing(t) => {
                 let cur = self.st.borrow().current.clone();
                 if cur.as_deref() == Some(&t.conversation_id) {
-                    self.thread_title.set_subtitle(if t.r#type == 1 { "typing…" } else { "" });
+                    let seq = self.nav.typing.get()+1;
+                    self.nav.typing.set(seq);
+                    if t.r#type == 1 {
+                        self.thread_title.set_subtitle("typing…");
+                        let weak = Rc::downgrade(self);
+                        glib::timeout_add_local_once(std::time::Duration::from_secs(8),move || {
+                            if let Some(me) = weak.upgrade() && me.nav.typing.get() == seq { me.restore_subtitle(); }
+                        });
+                    } else { self.restore_subtitle(); }
                 }
             }
             Event::Thumbnails { contacts, thumbs } => {
@@ -530,24 +522,30 @@ impl ChatsView {
     }
 
     fn upsert_conv(&self, c: Conv) {
-        if c.deleted || c.archived { self.remove_conv(&c.id); return; }
+        if c.deleted { self.remove_conv(&c.id); return; }
         let mut st = self.st.borrow_mut();
+        if st.current.as_ref() == Some(&c.id) { self.composer.set_visible(!c.read_only); }
         match st.convs.iter_mut().find(|x| x.id == c.id) {
             Some(x) => { let n = if c.unread { x.unread_count } else { 0 }; *x = c; x.unread_count = n; }
             None => st.convs.push(c),
         }
-        st.convs.sort_by(|a, b| b.ts.cmp(&a.ts));
+        st.convs.sort_by_key(|c| std::cmp::Reverse((c.pinned,c.ts)));
     }
 
     /// Drop a conversation from local state; closes the thread if it was the one open.
     fn remove_conv(&self, id: &str) {
         let mut st = self.st.borrow_mut();
+        self.drafts.borrow_mut().remove(id);
+        self.outgoing.borrow_mut().retain(|_, part| part.cid != id);
         st.convs.retain(|c| c.id != id);
         st.messages.remove(id);
         st.cursors.remove(id);
         if st.current.as_deref() == Some(id) {
             st.current = None;
             drop(st);
+            self.clear_entry();
+            self.take_tray();
+            self.nav.thread_rows.borrow_mut().clear();
             while let Some(r) = self.thread.row_at_index(0) { self.thread.remove(&r); }
             self.thread_title.set_title("");
             self.thread_title.set_subtitle("");
@@ -581,23 +579,6 @@ impl ChatsView {
                 }
             });
         });
-    }
-
-    fn rebuild_list(&self) {
-        let selected = self.st.borrow().current.clone();
-        while let Some(r) = self.list.row_at_index(0) { self.list.remove(&r); }
-        let convs = self.st.borrow().convs.clone();
-        let mut rows = HashMap::new();
-        for c in &convs {
-            let row = conv_row(c, &self.avatars.borrow());
-            self.list.append(&row);
-            rows.insert(c.id.clone(), row);
-        }
-        let sel = selected.and_then(|id| rows.get(&id).cloned());
-        self.st.borrow_mut().rows = rows;
-        // Last: selecting runs the selection handler, which may rebuild the list itself.
-        if let Some(row) = sel { self.list.select_row(Some(&row)); }
-        self.side_stack.set_visible_child_name(if convs.is_empty() { "empty" } else { "list" });
     }
 
     /// Ask the phone for contact photos of every conversation participant we haven't resolved
@@ -676,7 +657,7 @@ impl ChatsView {
         let avatars = self.avatars.borrow();
         for c in &st.convs {
             let Some(row) = st.rows.get(&c.id) else { continue };
-            let Some(slot) = (unsafe { row.data::<gtk4::Overlay>("avatar-slot").map(|o| o.as_ref().clone()) }) else { continue };
+            let Some(slot) = row.child().and_then(|b| b.first_child()).and_downcast::<gtk4::Overlay>() else { continue };
             slot.set_child(Some(&conv_avatar(c, LIST_AVATAR, &avatars)));
         }
     }
@@ -684,16 +665,24 @@ impl ChatsView {
     fn open(self: &Rc<Self>, id: &str) {
         let conv = self.st.borrow().convs.iter().find(|c| c.id == id).cloned();
         let Some(conv) = conv else { return };
+        self.switch_draft(id);
+        if !self.nav.find.text().is_empty() { self.nav.find.set_text(""); }
+        self.nav.find.set_visible(false);
+        self.nav.typing.set(self.nav.typing.get()+1);
         self.st.borrow_mut().current = Some(id.to_string());
         self.thread_title.set_title(&conv.name);
         self.thread_title.set_subtitle(if conv.is_rcs { "RCS" } else { "SMS/MMS" });
         self.widget.set_show_content(true);
-        self.composer.set_visible(true);
+        self.composer.set_visible(!conv.read_only);
         self.entry.grab_focus();
         // Push events can populate `messages` before this conversation is ever opened.
         // Only a cursor entry proves that its initial history fetch has completed.
         let loaded = self.st.borrow().cursors.contains_key(id);
-        if loaded { self.render_thread(ScrollTarget::Bottom); } else {
+        if loaded || self.st.borrow().messages.get(id).is_some_and(|v| !v.is_empty()) {
+            self.render_thread(ScrollTarget::Bottom);
+            if !loaded { self.fetch_history(id); }
+        } else {
+            self.nav.thread_rows.borrow_mut().clear();
             while let Some(r) = self.thread.row_at_index(0) { self.thread.remove(&r); }
             self.content_stack.set_visible_child_name("loading");
             self.fetch_history(id);
@@ -718,9 +707,12 @@ impl ChatsView {
                         // or during the fetch rather than replacing the event cache outright.
                         let msgs = st.messages.entry(id2.clone()).or_default();
                         for m in r.messages.iter().map(Msg::from_proto) {
-                            if !msgs.iter().any(|x| x.id == m.id || (!m.tmp_id.is_empty() && x.tmp_id == m.tmp_id)) {
-                                msgs.push(m);
-                            }
+                            if let Some(old) = msgs.iter_mut().find(|x| x.id == m.id || (!m.tmp_id.is_empty() && x.tmp_id == m.tmp_id)) {
+                                if old.local.is_some() {
+                                    me.outgoing.borrow_mut().remove(&old.tmp_id);
+                                    *old = m;
+                                }
+                            } else { msgs.push(m); }
                         }
                         msgs.sort_by_key(|m| m.ts);
                         // A refetch of an open thread keeps the cursor of pages already scrolled back to.
@@ -762,7 +754,7 @@ impl ChatsView {
         match t {
             A::BrowserInactive => { self.away.set(true); self.show_banner("Google Messages is open in another window.", Some("Use Here")); }
             A::BrowserInactiveFromTimeout | A::BrowserInactiveFromInactivity => { self.away.set(true); self.show_banner("Reconnecting to your phone…", None); }
-            A::BrowserActive => { if self.away.replace(false) { self.banner.set_revealed(false); self.resync(); } }
+            A::BrowserActive if self.away.replace(false) => { self.banner.set_revealed(false); self.resync(); }
             _ => {}
         }
     }
@@ -778,6 +770,7 @@ impl ChatsView {
     }
 
     fn push_message(self: &Rc<Self>, m: Msg, is_old: bool) {
+        if m.local.is_none() && !m.tmp_id.is_empty() { self.outgoing.borrow_mut().remove(&m.tmp_id); }
         let conv_id = m.conversation_id.clone();
         let viewing = self.st.borrow().current.as_deref() == Some(&conv_id);
         // Decide before touching the list: follow the conversation if the user is at its end or
@@ -790,7 +783,8 @@ impl ChatsView {
             let mut st = self.st.borrow_mut();
             let list = st.messages.entry(conv_id.clone()).or_default();
             if let Some(x) = list.iter_mut().find(|x| x.id == m.id || (!m.tmp_id.is_empty() && x.tmp_id == m.tmp_id)) { *x = m.clone(); }
-            else { list.push(m.clone()); list.sort_by_key(|m| m.ts); }
+            else { list.push(m.clone()); }
+            if !list.is_sorted_by_key(|m| m.ts) { list.sort_by_key(|m| m.ts); }
         }
         if is_new && !is_old && !m.from_me && !viewing {
             if let Some(c) = self.st.borrow_mut().convs.iter_mut().find(|c| c.id == conv_id) { c.unread = true; c.unread_count += 1; }
@@ -803,28 +797,6 @@ impl ChatsView {
     fn knows(&self, m: &Msg) -> bool {
         self.st.borrow().messages.get(&m.conversation_id)
             .is_some_and(|l| l.iter().any(|x| x.id == m.id || (!m.tmp_id.is_empty() && x.tmp_id == m.tmp_id)))
-    }
-
-    fn render_thread(self: &Rc<Self>, target: ScrollTarget) {
-        self.scroll_target.set(target);
-        // Destroying the focused widget makes GTK move focus and scroll to wherever it lands.
-        let focus = self.thread.root().and_then(|r| r.focus());
-        if focus.is_some_and(|f| f.is_ancestor(&self.thread)) { self.entry.grab_focus(); }
-        while let Some(r) = self.thread.row_at_index(0) { self.thread.remove(&r); }
-        let st = self.st.borrow();
-        let Some(cur) = &st.current else { return };
-        let Some(msgs) = st.messages.get(cur) else { return };
-        self.content_stack.set_visible_child_name("thread");
-        let conv = st.convs.iter().find(|c| &c.id == cur);
-        let group = conv.map(|c| c.is_group).unwrap_or(false);
-        let self_ids = conv.map(|c| c.self_ids.clone()).unwrap_or_default();
-        if st.cursors.get(cur).map(|c| c.is_some()).unwrap_or(false) {
-            let spinner = adw::Spinner::builder().width_request(24).height_request(24).margin_top(8).margin_bottom(8).halign(gtk4::Align::Center).build();
-            self.thread.append(&gtk4::ListBoxRow::builder().child(&spinner).activatable(false).selectable(false).build());
-        }
-        for m in msgs { self.thread.append(&self.bubble(m, group, &self_ids)); }
-        drop(st);
-        self.apply_scroll_target();
     }
 
     /// Move the thread to the pending target. Runs after every range change, so the position
@@ -855,12 +827,13 @@ impl ChatsView {
             ScrollTarget::FromBottom(d) => (adj.upper() - adj.value() - d).abs() < 1.0,
         };
         if !holds { self.scroll_target.set(ScrollTarget::Free); }
-        self.maybe_load_older();
+        if !self.nav.rendering.get() && self.nav.find.text().is_empty() { self.maybe_load_older(); }
     }
 
     /// Called on every scroll: when the top of the thread comes within a screen of view, fetch
     /// the next page of older messages and prepend them without moving what the user is looking at.
     fn maybe_load_older(self: &Rc<Self>) {
+        if !self.nav.find.text().is_empty() { return; }
         let adj = self.thread_scroll.vadjustment();
         if adj.value() > adj.page_size() { return; }
         let (id, cursor) = {
@@ -871,6 +844,7 @@ impl ChatsView {
             (id, cursor)
         };
         let (tx, rx) = async_channel::bounded(1);
+        let previous = cursor.clone();
         let (c, id2) = (self.client.clone(), id.clone());
         crate::rt::spawn(async move { let _ = tx.send(c.list_messages(&id2, PAGE, Some(cursor)).await).await; });
         let me = self.clone();
@@ -879,7 +853,7 @@ impl ChatsView {
             me.st.borrow_mut().loading_older.remove(&id);
             match r {
                 Ok(Ok(r)) => {
-                    let more = (r.messages.len() as i64) >= PAGE;
+                    let more = (r.messages.len() as i64) >= PAGE && r.cursor.as_ref().is_some_and(|c| c != &previous);
                     let added = {
                         let mut st = me.st.borrow_mut();
                         st.cursors.insert(id.clone(), r.cursor.filter(|_| more));
@@ -905,6 +879,11 @@ impl ChatsView {
         });
     }
 
+    fn stop_typing(&self,id:String) {
+        let c = self.client.clone();
+        crate::rt::spawn(async move { let _ = c.set_typing(&id,false).await; });
+    }
+
     fn entry_text(&self) -> String {
         let b = self.entry.buffer();
         b.text(&b.start_iter(), &b.end_iter(), false).to_string()
@@ -915,167 +894,23 @@ impl ChatsView {
         self.cursor.snap();
     }
 
-    fn send_current(self: &Rc<Self>) {
-        let text = self.entry_text();
-        let has_pending = !self.pending.borrow().is_empty();
-        if text.trim().is_empty() && !has_pending { return; }
-        let conv = { let st = self.st.borrow(); st.current.as_ref().and_then(|id| st.convs.iter().find(|c| &c.id == id).cloned()) };
-        let Some(conv) = conv else { return };
-        self.clear_entry();
-        if has_pending { self.send_pending(conv, text); return; }
-        let c = self.client.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        let (cid, pid, t) = (conv.id.clone(), conv.default_outgoing_id.clone(), text.clone());
-        crate::rt::spawn(async move { let _ = tx.send(c.send_text(&cid, &pid, &t, None).await).await; });
-        let me = self.clone();
-        glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => me.toast.add_toast(adw::Toast::new(&format!("Send failed: {e:#}"))),
-                Err(_) => {}
-            }
-        });
-    }
+
 }
 
 impl ChatsView {
-    /// GIF search popover on the composer's GIF button: a debounced KLIPY search filling a
-    /// grid of animated previews; clicking one downloads the GIF and sends it like any attachment.
-    /// With the search empty, the grid shows the GIFs sent most recently.
-    fn build_gif_picker(self: &Rc<Self>) {
-        let pop = gtk4::Popover::builder().width_request(372).build();
-        pop.set_parent(&self.gif_btn);
-        let search = gtk4::SearchEntry::builder().placeholder_text("Search GIFs").build();
-        let grid = gtk4::FlowBox::builder().selection_mode(gtk4::SelectionMode::None).min_children_per_line(3).max_children_per_line(3)
-            .homogeneous(true).row_spacing(4).column_spacing(4).valign(gtk4::Align::Start).build();
-        let scroll = gtk4::ScrolledWindow::builder().child(&grid).hscrollbar_policy(gtk4::PolicyType::Never).height_request(400).build();
-        let status = gtk4::Label::builder().label("Type to search").css_classes(["dim-label"]).margin_top(12).margin_bottom(12).build();
-        let col = gtk4::Box::builder().orientation(gtk4::Orientation::Vertical).spacing(6).build();
-        col.append(&search); col.append(&status); col.append(&scroll);
-        pop.set_child(Some(&col));
-        let show_recent: Rc<dyn Fn()> = {
-            let (me, grid, status) = (self.clone(), grid.clone(), status.clone());
-            Rc::new(move || {
-                Self::clear_flow(&grid);
-                let recent = crate::gif::history();
-                status.set_label(if recent.is_empty() { "Type to search" } else { "Recently sent" });
-                status.set_visible(true);
-                for g in recent { grid.append(&me.gif_tile(g)); }
-            })
-        };
-        let (s, recent) = (search.clone(), show_recent.clone());
-        pop.connect_show(move |_| { s.grab_focus(); if s.text().trim().is_empty() { recent(); } });
-        let p = pop.clone();
-        self.gif_btn.connect_clicked(move |_| p.popup());
-
-        // Each keystroke bumps the generation; a query only runs (and its results only land) if it
-        // is still the latest one 350ms later.
-        let generation = Rc::new(Cell::new(0u64));
-        let me = self.clone();
-        let grid2 = grid.clone();
-        search.connect_search_changed(move |e| {
-            let grid = &grid2;
-            let query = e.text().to_string();
-            generation.set(generation.get() + 1);
-            let my_gen = generation.get();
-            if query.trim().is_empty() { show_recent(); return; }
-            let (generation, status, grid, me) = (generation.clone(), status.clone(), grid.clone(), me.clone());
-            glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
-                if generation.get() != my_gen { return; }
-                status.set_label("Searching…"); status.set_visible(true);
-                let (tx, rx) = async_channel::bounded(1);
-                let key = me.settings.borrow().klipy_api_key.clone();
-                crate::rt::spawn(async move { let _ = tx.send(crate::gif::search(&key, &query, 0).await).await; });
-                glib::spawn_future_local(async move {
-                    let Ok(res) = rx.recv().await else { return };
-                    if generation.get() != my_gen { return; }
-                    Self::clear_flow(&grid);
-                    match res {
-                        Ok(gifs) if gifs.is_empty() => status.set_label("No GIFs found"),
-                        Ok(gifs) => { status.set_visible(false); for g in gifs.into_iter().take(45) { grid.append(&me.gif_tile(g)); } }
-                        Err(e) => status.set_label(&format!("{e:#}")),
-                    }
-                });
-            });
-        });
-        let p = pop.clone();
-        // Popover clicks route via the tile's stored URL; close the popover once a GIF is chosen.
-        let me = self.clone();
-        grid.connect_child_activated(move |_, child| {
-            let Some(gif) = (unsafe { child.child().and_then(|c| c.data::<crate::gif::Gif>("gif")).map(|g| g.as_ref().clone()) }) else { return };
-            p.popdown();
-            me.send_gif(gif);
-        });
-    }
-
-    fn clear_flow(grid: &gtk4::FlowBox) {
-        while let Some(c) = grid.first_child() { grid.remove(&c); }
-    }
-
-    /// A grid tile: a fixed-size picture that shows the still while the animated preview loads in
-    /// the background, then plays the preview.
-    fn gif_tile(self: &Rc<Self>, g: crate::gif::Gif) -> gtk4::Widget {
-        let pic = gtk4::Picture::builder().content_fit(gtk4::ContentFit::Cover).can_shrink(true).overflow(gtk4::Overflow::Hidden).build();
-        pic.set_size_request(112, 112);
-        let btn = gtk4::Button::builder().child(&pic).css_classes(["flat", "bubo-gif-tile"]).tooltip_text(&g.url).build();
-        let (still, preview) = (g.still.clone(), g.preview.clone());
-        unsafe { btn.set_data("gif", g); }
-        // The still is tiny, so it lands first; the preview replaces it once downloaded.
-        let (tx, rx) = async_channel::bounded(2);
-        crate::rt::spawn(async move {
-            if !still.is_empty() && let Ok(b) = crate::gif::thumbnail(&still).await { let _ = tx.send((false, b)).await; }
-            if let Ok(b) = crate::gif::thumbnail(&preview).await { let _ = tx.send((true, b)).await; }
-        });
-        let weak = pic.downgrade();
-        glib::spawn_future_local(async move {
-            while let Ok((animated, bytes)) = rx.recv().await {
-                let Some(pic) = weak.upgrade() else { return };
-                if animated && Self::play_gif(&pic, &bytes).is_ok() { continue; }
-                if let Ok(tex) = gtk4::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)) { pic.set_paintable(Some(&tex)); }
-            }
-        });
-        // FlowBox activates the child on click; the button itself just needs to not swallow it.
-        let btn2 = btn.clone();
-        btn.connect_clicked(move |_| { if let Some(child) = btn2.parent().and_downcast::<gtk4::FlowBoxChild>() { child.activate(); } });
-        btn.upcast()
-    }
-
-    /// Download a GIF, upload it, and send it (with any composer text after it). Once sent, it
-    /// joins the picker's history.
-    fn send_gif(self: &Rc<Self>, gif: crate::gif::Gif) {
-        let conv = { let st = self.st.borrow(); st.current.as_ref().and_then(|id| st.convs.iter().find(|c| &c.id == id).cloned()) };
-        let Some(conv) = conv else { return };
-        self.toast.add_toast(adw::Toast::new("Sending GIF…"));
-        let (tx, rx) = async_channel::bounded(1);
-        let (c, cid, pid, caption, url) = (self.client.clone(), conv.id.clone(), conv.default_outgoing_id.clone(), self.entry_text(), gif.url.clone());
-        self.clear_entry();
-        crate::rt::spawn(async move {
-            let r = async {
-                let data = crate::gif::download(&url).await?;
-                let media = c.upload_media(&data, "animation.gif", "image/gif").await?;
-                c.send_media(&cid, &pid, media, &caption, None).await
-            }.await;
-            let _ = tx.send(r).await;
-        });
-        let me = self.clone();
-        glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(())) => crate::gif::remember(&gif),
-                Ok(Err(e)) => me.toast.add_toast(adw::Toast::new(&format!("GIF send failed: {e:#}"))),
-                Err(_) => {}
-            }
-        });
-    }
-
     /// Read files or an image off the clipboard into the composer tray.
     fn paste_attachments(self: &Rc<Self>, cb: gtk4::gdk::Clipboard, files: bool) {
+        let Some(cid) = self.st.borrow().current.clone() else { return };
+        let staging = self.begin_staging(&cid);
         let me = self.clone();
         glib::spawn_future_local(async move {
+            let _staging = staging;
             let got = if files { Self::clipboard_files(&cb).await } else { Self::clipboard_image(&cb).await };
             match got {
-                Ok(items) if !items.is_empty() => for (data, name, mime) in items { me.stage_attachment(data, name, mime); },
+                Ok(items) if !items.is_empty() => for (data, name, mime) in items { me.stage_attachment(&cid, data, name, mime, None); },
                 // e.g. a uri-list of web links: nothing local to attach, so paste it as text after all
                 Ok(_) => if let Ok(Some(t)) = cb.read_text_future().await {
+                    if me.st.borrow().current.as_ref() != Some(&cid) { me.drafts.borrow_mut().entry(cid).or_default().text.push_str(&t); return; }
                     let b = me.entry.buffer();
                     b.delete_selection(true, true);
                     b.insert_at_cursor(&t);
@@ -1092,7 +927,7 @@ impl ChatsView {
         let mut out = Vec::new();
         for path in list.files().iter().filter_map(|f| f.path()).filter(|p| p.is_file()) {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-            let data = std::fs::read(&path).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            let data = crate::rt::handle().spawn(tokio::fs::read(path)).await?.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
             let mime = gtk4::gio::content_type_guess(Some(&name), Some(data.as_slice())).0.to_string();
             out.push((data, name, mime));
         }
@@ -1116,7 +951,7 @@ impl ChatsView {
     }
 
     /// Add a file to the composer tray: a thumbnail for images, an icon and name otherwise.
-    fn stage_attachment(self: &Rc<Self>, data: Vec<u8>, name: String, mime: String) {
+    fn stage_attachment(self: &Rc<Self>, cid: &str, data: Vec<u8>, name: String, mime: String, gif: Option<crate::gif::Gif>) {
         let thumb = if mime.starts_with("image/") { Self::square_thumbnail(&data, 160) } else { None };
         let preview: gtk4::Widget = match thumb {
             // An Image draws at its pixel size whatever the paintable's own size; a Picture would
@@ -1137,17 +972,23 @@ impl ChatsView {
             .halign(gtk4::Align::End).valign(gtk4::Align::Start).tooltip_text("Remove").build();
         overlay.add_overlay(&remove);
         let tile: gtk4::Widget = overlay.upcast();
-        let me = self.clone();
-        let t = tile.clone();
+        let me = Rc::downgrade(self);
+        let t = tile.downgrade();
         remove.connect_clicked(move |_| {
+            let (Some(me), Some(t)) = (me.upgrade(), t.upgrade()) else { return };
             me.pending.borrow_mut().retain(|p| p.tile != t);
             me.pending_box.remove(&t);
             me.pending_box.set_visible(!me.pending.borrow().is_empty());
             me.entry.grab_focus();
         });
-        self.pending_box.append(&tile);
-        self.pending_box.set_visible(true);
-        self.pending.borrow_mut().push(Pending { data, name, mime, tile });
+        let item = Pending { data, name, mime, tile, gif };
+        if self.st.borrow().current.as_deref() == Some(cid) {
+            self.pending_box.append(&item.tile);
+            self.pending_box.set_visible(true);
+            self.pending.borrow_mut().push(item);
+        } else if self.st.borrow().convs.iter().any(|c| c.id == cid) {
+            self.drafts.borrow_mut().entry(cid.to_owned()).or_default().items.push(item);
+        }
     }
 
     /// A centre-cropped `side`×`side` texture of an image, for tray tiles (2× the tile size so it
@@ -1160,70 +1001,6 @@ impl ChatsView {
         let sq = pb.new_subpixbuf((w - s) / 2, (h - s) / 2, s, s);
         let scaled = sq.scale_simple(side, side, gtk4::gdk_pixbuf::InterpType::Bilinear)?;
         Some(gtk4::gdk::Texture::for_pixbuf(&scaled))
-    }
-
-    /// Upload and send everything in the tray, in order; the composer text follows the last one
-    /// as its own message so it lands beneath the pictures.
-    fn send_pending(self: &Rc<Self>, conv: Conv, text: String) {
-        let items: Vec<(Vec<u8>, String, String)> = self.pending.borrow_mut().drain(..).map(|p| {
-            self.pending_box.remove(&p.tile);
-            (p.data, p.name, p.mime)
-        }).collect();
-        self.pending_box.set_visible(false);
-        let n = items.len();
-        self.toast.add_toast(adw::Toast::new(&if n == 1 { format!("Sending {}…", items[0].1) } else { format!("Sending {n} attachments…") }));
-        let caption = if text.trim().is_empty() { String::new() } else { text };
-        let (tx, rx) = async_channel::bounded(1);
-        let (c, cid, pid) = (self.client.clone(), conv.id.clone(), conv.default_outgoing_id.clone());
-        crate::rt::spawn(async move {
-            let r = async {
-                for (i, (data, name, mime)) in items.into_iter().enumerate() {
-                    let media = c.upload_media(&data, &name, &mime).await?;
-                    c.send_media(&cid, &pid, media, if i + 1 == n { &caption } else { "" }, None).await?;
-                }
-                anyhow::Ok(())
-            }.await;
-            let _ = tx.send(r).await;
-        });
-        let me = self.clone();
-        glib::spawn_future_local(async move {
-            if let Ok(Err(e)) = rx.recv().await { me.toast.add_toast(adw::Toast::new(&format!("Send failed: {e:#}"))); }
-        });
-    }
-
-    /// Open a file chooser, upload the chosen file, and send it to the open conversation.
-    fn pick_and_send(self: &Rc<Self>) {
-        let conv = { let st = self.st.borrow(); st.current.as_ref().and_then(|id| st.convs.iter().find(|c| &c.id == id).cloned()) };
-        let Some(conv) = conv else { return };
-        let dialog = gtk4::FileDialog::builder().title("Send a file").build();
-        let me = self.clone();
-        let win = me.win.clone();
-        dialog.open(Some(&win), None::<&gtk4::gio::Cancellable>, move |res| {
-            let Ok(file) = res else { return };
-            let Some(path) = file.path() else { return };
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-            let data = match std::fs::read(&path) { Ok(d) => d, Err(e) => { me.toast.add_toast(adw::Toast::new(&format!("Could not read file: {e}"))); return; } };
-            let mime = gtk4::gio::content_type_guess(Some(&name), Some(data.as_slice())).0.to_string();
-            me.toast.add_toast(adw::Toast::new(&format!("Sending {name}…")));
-            let (tx, rx) = async_channel::bounded(1);
-            let (c, cid, pid, caption) = (me.client.clone(), conv.id.clone(), conv.default_outgoing_id.clone(), me.entry_text());
-            crate::rt::spawn(async move {
-                let r = match c.upload_media(&data, &name, &mime).await {
-                    Ok(media) => c.send_media(&cid, &pid, media, &caption, None).await,
-                    Err(e) => Err(e),
-                };
-                let _ = tx.send(r).await;
-            });
-            me.clear_entry();
-            let me2 = me.clone();
-            glib::spawn_future_local(async move {
-                match rx.recv().await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => me2.toast.add_toast(adw::Toast::new(&format!("Send failed: {e:#}"))),
-                    Err(_) => {}
-                }
-            });
-        });
     }
 
     /// Whether an inbound message is news: not ours, not backfill, and not an update to one we
@@ -1278,6 +1055,9 @@ impl ChatsView {
     }
 
     fn jump_to(self: &Rc<Self>, id: &str) {
+        let archive = self.st.borrow().convs.iter().any(|c| c.id == id && c.archived);
+        self.nav.archive.set_active(archive);
+        self.nav.search.set_text("");
         let row = self.st.borrow().rows.get(id).cloned();
         match row { Some(row) => self.list.select_row(Some(&row)), None => self.open(id) }
     }
@@ -1299,10 +1079,13 @@ impl ChatsView {
 
         // Rebuild the rows for the current query. Each row carries the number to dial.
         let me_w = Rc::downgrade(self);
+        let choices = Rc::new(RefCell::new(Vec::<(String,Option<String>)>::new()));
+        let rows = choices.clone();
         let (list2, pages2) = (list.clone(), pages.clone());
         let fill: Rc<dyn Fn(&str)> = Rc::new(move |query: &str| {
             let Some(me) = me_w.upgrade() else { return };
             let Some(contacts) = me.contacts.borrow().clone() else { pages2.set_visible_child_name("loading"); return };
+            rows.borrow_mut().clear();
             while let Some(r) = list2.row_at_index(0) { list2.remove(&r); }
             let q = query.trim().to_lowercase();
             let qdigits: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -1311,7 +1094,7 @@ impl ChatsView {
                 let row = adw::ActionRow::builder().title(format!("Send to {num}")).subtitle("Not in your contacts").activatable(true).build();
                 let icon = gtk4::Image::from_icon_name("phone-symbolic"); icon.set_pixel_size(24);
                 row.add_prefix(&icon);
-                unsafe { row.set_data("number", num); }
+                rows.borrow_mut().push((num,None));
                 list2.append(&row); n += 1;
             }
             let avatars = me.avatars.borrow();
@@ -1324,7 +1107,7 @@ impl ChatsView {
                 let key = contact_key(&c.contact_id);
                 if let Some(Some(tex)) = avatars.get(&key).or_else(|| avatars.get(&c.participant_id)) { av.set_custom_image(Some(tex)); }
                 row.add_prefix(&av);
-                unsafe { row.set_data("number", c.number.clone()); if !c.contact_id.is_empty() { row.set_data("pid", key); } }
+                rows.borrow_mut().push((c.number.clone(),(!c.contact_id.is_empty()).then_some(key)));
                 list2.append(&row); n += 1;
             }
             pages2.set_visible_child_name(if n == 0 { "empty" } else { "list" });
@@ -1334,13 +1117,14 @@ impl ChatsView {
         // (without rebuilding, so the user's place in the list holds).
         let me_w = Rc::downgrade(self);
         let l = list.clone();
+        let rows = choices.clone();
         let paint: Rc<dyn Fn()> = Rc::new(move || {
             let Some(me) = me_w.upgrade() else { return };
             let avatars = me.avatars.borrow();
             let mut i = 0;
             while let Some(row) = l.row_at_index(i) {
                 i += 1;
-                let Some(pid) = (unsafe { row.data::<String>("pid").map(|p| p.as_ref().clone()) }) else { continue };
+                let Some(pid) = rows.borrow().get(row.index() as usize).and_then(|r| r.1.clone()) else { continue };
                 let Some(Some(tex)) = avatars.get(&pid) else { continue };
                 if let Some(av) = find_avatar(row.upcast_ref()) { av.set_custom_image(Some(tex)); }
             }
@@ -1350,26 +1134,22 @@ impl ChatsView {
             let me = Rc::downgrade(self);
             dialog.connect_closed(move |_| { if let Some(me) = me.upgrade() { *me.contact_picker_paint.borrow_mut() = None; } });
         }
-        let (me_w, l, p) = (Rc::downgrade(self), list.clone(), paint.clone());
+        let (me_w, rows, p) = (Rc::downgrade(self), choices.clone(), paint.clone());
         let fill_inner = fill;
         let fill: Rc<dyn Fn(&str)> = Rc::new(move |q: &str| {
             fill_inner(q);
             let Some(me) = me_w.upgrade() else { return };
-            let mut ids = Vec::new();
-            let mut i = 0;
-            while let Some(row) = l.row_at_index(i) {
-                i += 1;
-                if let Some(pid) = unsafe { row.data::<String>("pid").map(|p| p.as_ref().clone()) } { ids.push(pid); }
-            }
+            let ids = rows.borrow().iter().filter_map(|r| r.1.clone()).collect();
             let p = p.clone();
             me.request_avatars(ids, true, move || p());
         });
 
         let f = fill.clone();
         search.connect_search_changed(move |e| f(&e.text()));
-        let (me, d) = (self.clone(), dialog.clone());
+        let (me, d) = (Rc::downgrade(self), dialog.downgrade());
         list.connect_row_activated(move |_, row| {
-            let Some(num) = (unsafe { row.data::<String>("number").map(|p| p.as_ref().clone()) }) else { return };
+            let (Some(me),Some(d)) = (me.upgrade(),d.upgrade()) else { return };
+            let Some(num) = choices.borrow().get(row.index() as usize).map(|r| r.0.clone()) else { return };
             d.close();
             me.start_conversation(num);
         });
@@ -1583,10 +1363,10 @@ impl ChatsView {
             let chooser = gtk4::FileDialog::builder().title("Choose a notification sound").default_filter(&filter).filters(&filters).modal(true).build();
             let (me, row) = (me.clone(), row.clone());
             chooser.open(Some(&win), gtk4::gio::Cancellable::NONE, move |res| {
-                if let Ok(f) = res { if let Some(p) = f.path() {
+                if let Ok(f) = res && let Some(p) = f.path() {
                     row.set_subtitle(&p.to_string_lossy());
                     let mut s = me.settings.borrow_mut(); s.notification_sound = Sound::File(p); s.save();
-                } }
+                }
             });
         });
         let test = adw::ButtonRow::builder().title("Send a test notification").build();
@@ -1658,7 +1438,8 @@ fn conv_row(c: &Conv, avatars: &HashMap<String, Option<gtk4::gdk::Texture>>) -> 
     let name = gtk4::Label::builder().label(&c.name).xalign(0.0).ellipsize(gtk4::pango::EllipsizeMode::End).hexpand(true).valign(gtk4::Align::End).build();
     if c.unread { name.add_css_class("heading"); }
     let time = gtk4::Label::builder().label(fmt_time(c.ts)).css_classes(["bubo-meta"]).valign(gtk4::Align::End).build();
-    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8); top.append(&name); top.append(&time);
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8); if c.pinned { top.append(&gtk4::Image::from_icon_name("view-pin-symbolic")); }
+    top.append(&name); top.append(&time);
 
     let preview = if c.snippet.is_empty() { String::new() }
         else if c.last_from_me { format!("You: {}", c.snippet) }
@@ -1674,10 +1455,13 @@ fn conv_row(c: &Conv, avatars: &HashMap<String, Option<gtk4::gdk::Texture>>) -> 
     let row_box = gtk4::Box::builder().orientation(gtk4::Orientation::Horizontal).spacing(12).build();
     row_box.append(&overlay); row_box.append(&col);
     let row = gtk4::ListBoxRow::builder().child(&row_box).build();
-    unsafe { row.set_data("conv-id", c.id.clone()); row.set_data("avatar-slot", overlay.clone()); }
+
 
     // Right-click (or long-press) → context menu. Actions live in the "conv" group on the list.
     let menu = gtk4::gio::Menu::new();
+    let archive = gtk4::gio::MenuItem::new(Some(if c.archived { "Move to inbox" } else { "Archive" }),None);
+    archive.set_action_and_target_value(Some("conv.archive"), Some(&c.id.to_variant()));
+    menu.append_item(&archive);
     let del = gtk4::gio::MenuItem::new(Some("Delete conversation"), None);
     del.set_action_and_target_value(Some("conv.delete"), Some(&c.id.to_variant()));
     menu.append_item(&del);
@@ -1741,7 +1525,13 @@ fn conv_avatar(c: &Conv, size: i32, avatars: &HashMap<String, Option<gtk4::gdk::
 }
 
 impl ChatsView {
-    fn bubble(self: &Rc<Self>, m: &Msg, group: bool, self_ids: &[String]) -> gtk4::ListBoxRow {
+    fn bubble(self: &Rc<Self>, m: &Msg, group: bool, self_ids: &[String], quoted: Option<&str>) -> gtk4::ListBoxRow {
+    if m.is_tombstone() {
+        let label = gtk4::Label::builder().label(if m.status == 300 { "Message deleted" } else { &m.text })
+            .wrap(true).css_classes(["dim-label","caption"]).build();
+        return gtk4::ListBoxRow::builder().child(&label).activatable(false).selectable(false).build();
+    }
+    let jumbo = m.media.is_empty().then(|| presentation::emoji_count(&m.text)).flatten();
     let halign = if m.from_me { gtk4::Align::End } else { gtk4::Align::Start };
     let col = gtk4::Box::builder().orientation(gtk4::Orientation::Vertical).spacing(4).halign(halign).build();
     let bubble = gtk4::Box::builder().orientation(gtk4::Orientation::Vertical).spacing(6).css_classes(["bubo-bubble", if m.from_me { "bubo-me" } else { "bubo-them" }]).halign(halign).build();
@@ -1757,52 +1547,69 @@ impl ChatsView {
         hdr.append(&av); hdr.append(&name);
         col.append(&hdr);
     }
+    if m.reply_to.is_some() {
+        let quoted = match quoted { None => "Original message unavailable", Some("") => "Attachment", Some(text) => text };
+        let quote = gtk4::Label::builder().label(format!("↪ {quoted}")).max_width_chars(42)
+            .ellipsize(gtk4::pango::EllipsizeMode::End).single_line_mode(true).halign(halign)
+            .css_classes(["dim-label","caption"]).build();
+        col.append(&quote);
+    }
     // Images and videos stand alone (no bubble, Android-Messages style); other files sit inside the bubble.
     for md in &m.media {
         let w = self.attachment_widget(md);
         if md.is_image() || md.is_video() { w.set_halign(halign); col.append(&w); } else { bubble.append(&w); }
     }
     if !m.text.trim().is_empty() {
-        bubble.append(&gtk4::Label::builder().label(&m.text).wrap(true).wrap_mode(gtk4::pango::WrapMode::WordChar).xalign(0.0).selectable(true).max_width_chars(60).build());
+        let label = gtk4::Label::builder().wrap(true).wrap_mode(gtk4::pango::WrapMode::WordChar).xalign(0.0).selectable(true).max_width_chars(60).build();
+        if let Some(n) = jumbo {
+            label.set_label(m.text.trim());
+            label.add_css_class(&format!("bubo-jumbo-{n}"));
+            col.append(&label);
+        } else {
+            label.set_markup(&presentation::links(&m.text));
+            bubble.append(&label);
+        }
     }
     if bubble.first_child().is_some() { col.append(&bubble); }
     let mine = my_reaction(&m.reactions, self_ids);
     if !m.reactions.is_empty() {
         let chips = gtk4::Box::builder().orientation(gtk4::Orientation::Horizontal).spacing(2).halign(halign).css_classes(["bubo-reactions"]).build();
+        if jumbo.is_some() { chips.add_css_class("bare"); }
         for r in &m.reactions {
             let label = if r.participant_ids.len() > 1 { format!("{} {}", r.emoji, r.participant_ids.len()) } else { r.emoji.clone() };
             let is_mine = mine.is_some_and(|e| e == r.emoji);
             let chip = gtk4::Button::builder().label(&label).css_classes(["bubo-reaction"]).focus_on_click(false)
                 .tooltip_text(if is_mine { "Remove your reaction".to_string() } else { format!("React with {}", r.emoji) }).build();
             if is_mine { chip.add_css_class("bubo-reaction-mine"); }
-            let (me, cid, mid, e) = (self.clone(), m.conversation_id.clone(), m.id.clone(), r.emoji.clone());
-            chip.connect_clicked(move |_| me.react(&cid, &mid, &e));
+            let (me, cid, mid, e) = (Rc::downgrade(self), m.conversation_id.clone(), m.id.clone(), r.emoji.clone());
+            chip.connect_clicked(move |_| if let Some(me) = me.upgrade() { me.react(&cid, &mid, &e); });
             chips.append(&chip);
         }
         col.append(&chips);
     }
     // Right-click (or long-press on touch) opens the reaction menu. It runs in the capture phase
     // so it wins over the selectable label's own menu; that menu's "Copy" lives in ours instead.
-    if !m.id.is_empty() {
+    if m.local.is_none() && !m.id.is_empty() {
         let click = gtk4::GestureClick::builder().button(gtk4::gdk::BUTTON_SECONDARY).propagation_phase(gtk4::PropagationPhase::Capture).build();
-        let (me, msg, w) = (self.clone(), m.clone(), col.downgrade());
+        let (me, msg, w) = (Rc::downgrade(self), m.clone(), col.downgrade());
         click.connect_pressed(move |g, _, x, y| {
             g.set_state(gtk4::EventSequenceState::Claimed);
-            if let Some(w) = w.upgrade() { me.reaction_menu(&w, x, y, &msg); }
+            if let (Some(me),Some(w)) = (me.upgrade(),w.upgrade()) { me.reaction_menu(&w, x, y, &msg); }
         });
         col.add_controller(click);
         let press = gtk4::GestureLongPress::builder().touch_only(true).propagation_phase(gtk4::PropagationPhase::Capture).build();
-        let (me, msg, w) = (self.clone(), m.clone(), col.downgrade());
+        let (me, msg, w) = (Rc::downgrade(self), m.clone(), col.downgrade());
         press.connect_pressed(move |g, x, y| {
             g.set_state(gtk4::EventSequenceState::Claimed);
-            if let Some(w) = w.upgrade() { me.reaction_menu(&w, x, y, &msg); }
+            if let (Some(me),Some(w)) = (me.upgrade(),w.upgrade()) { me.reaction_menu(&w, x, y, &msg); }
         });
         col.add_controller(press);
     }
     let mut meta = fmt_time(m.ts);
-    if m.from_me { meta.push_str(match m.status { 1 | 2 | 3 | 4 | 5 | 6 => " · sent", 11 => " · delivered", 12 => " · read", s if s >= 100 => " · failed", _ => "" }); }
+    if m.from_me { meta.push_str(presentation::status(m.status,m.local)); }
     let meta = gtk4::Label::builder().label(&meta).css_classes(["bubo-meta"]).halign(halign).build();
     col.append(&meta);
+    self.recovery_actions(m, &col);
     gtk4::ListBoxRow::builder().child(&col).activatable(false).selectable(false).build()
     }
 
@@ -1875,7 +1682,7 @@ impl ChatsView {
                 None => after.push(Reaction { emoji: emoji.into(), participant_ids: vec![me_id] }),
             }
         }
-        self.set_reactions(conv_id, msg_id, after);
+        self.set_reactions(conv_id, msg_id, after.clone());
         let (tx, rx) = async_channel::bounded(1);
         let (c, mid, e) = (self.client.clone(), msg_id.to_owned(), emoji.to_owned());
         crate::rt::spawn(async move { let _ = tx.send(c.send_reaction(&mid, &e, action).await).await; });
@@ -1883,7 +1690,8 @@ impl ChatsView {
         glib::spawn_future_local(async move {
             if let Ok(Err(e)) = rx.recv().await {
                 me.toast.add_toast(adw::Toast::new(&format!("Reaction failed: {e:#}")));
-                me.set_reactions(&cid, &mid, before);
+                let unchanged = me.st.borrow().messages.get(&cid).is_some_and(|ms| ms.iter().any(|m| m.id == mid && m.reactions == after));
+                if unchanged { me.set_reactions(&cid, &mid, before); }
             }
         });
     }
@@ -1904,12 +1712,13 @@ impl ChatsView {
     fn lazy_load_image(self: &Rc<Self>, holder: &gtk4::Box, pic: &gtk4::Picture, md: &Media) {
         let Some((att_id, key)) = md.source() else { return };
         let md = md.clone();
-        let sw = self.thread_scroll.clone();
+        let sw = self.thread_scroll.downgrade();
         let fired = Rc::new(std::cell::Cell::new(false));
-        let (me, holder, pic0) = (self.clone(), holder.clone(), pic.clone());
+        let (me, holder, pic0) = (Rc::downgrade(self), holder.downgrade(), pic.downgrade());
         let check: Rc<dyn Fn()> = Rc::new(move || {
-            let pic = &pic0;
+            let (Some(me),Some(holder),Some(pic)) = (me.upgrade(),holder.upgrade(),pic0.upgrade()) else { return };
             if fired.get() || !pic.is_mapped() { return; }
+            let Some(sw) = sw.upgrade() else { return };
             let Some(b) = pic.compute_bounds(&sw) else { return };
             let vh = sw.height() as f32;
             if b.y() > vh * 2.0 || b.y() + b.height() < -vh { return; }
@@ -1935,11 +1744,8 @@ impl ChatsView {
         });
         // Re-check on map, on scroll, and whenever the scroller is resized.
         let c = check.clone(); pic.connect_map(move |_| c());
-        let c = check.clone(); let weak = pic.downgrade();
-        let id = self.thread_scroll.vadjustment().connect_value_changed(move |_| { if weak.upgrade().is_some() { c(); } });
-        let adj = self.thread_scroll.vadjustment();
-        let handler = Rc::new(RefCell::new(Some(id)));
-        pic.connect_unrealize(move |_| { if let Some(id) = handler.borrow_mut().take() { adj.disconnect(id); } });
+        let c = check.clone();
+        self.thread_scroll.vadjustment().connect_closure("value-changed",false,glib::closure_local!(#[watch] pic, move |_:gtk4::Adjustment| { let _ = &pic; c(); }));
         // The scroller lays out after map; poll once shortly after so the initial screen fills in.
         let c = check.clone(); glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || c());
     }
@@ -1962,7 +1768,7 @@ impl ChatsView {
         pic.add_controller(click);
         let fit = |pic: &gtk4::Picture, w: i32, h: i32| {
             let (w, h) = (w.max(1) as f64, h.max(1) as f64);
-            let k = (360.0 / w).min(480.0 / h);
+            let k = (360.0 / w).min(480.0 / h).min(2.0);
             pic.set_size_request((w * k).round() as i32, (h * k).round() as i32);
         };
         let (w, h) = Self::set_picture_bytes(&pic, bytes)?;
@@ -1982,7 +1788,7 @@ impl ChatsView {
     /// place. The phone sends most pictures as a thumbnail only and uploads the original when
     /// asked, so for those, ask it first.
     fn open_image(self: &Rc<Self>, from: &gtk4::Widget, shown: glib::Bytes, md: Option<Media>) {
-        let cached = md.as_ref().filter(|m| !m.id.is_empty()).and_then(|m| self.media_cache.borrow().get(&m.id).cloned());
+        let cached = md.as_ref().filter(|m| !m.id.is_empty()).and_then(|m| self.media_cache.borrow_mut().get(&m.id).cloned());
         let start = cached.as_ref().map(|b| glib::Bytes::from(b.as_slice())).unwrap_or(shown);
         let Some((pic, spinner)) = Self::show_fullscreen(from, &start) else { return };
         let Some(md) = md else { return };
@@ -2057,18 +1863,7 @@ impl ChatsView {
         let iter = anim.iter(None);
         pic.set_paintable(Some(&gtk4::gdk::Texture::for_pixbuf(&iter.pixbuf())));
         if !anim.is_static_image() {
-            fn tick(pic: glib::WeakRef<gtk4::Picture>, iter: gtk4::gdk_pixbuf::PixbufAnimationIter) {
-                let delay = iter.delay_time().unwrap_or(std::time::Duration::from_millis(100)).max(std::time::Duration::from_millis(20));
-                glib::timeout_add_local_once(delay, move || {
-                    let Some(p) = pic.upgrade() else { return };
-                    if p.is_mapped() {
-                        iter.advance(std::time::SystemTime::now());
-                        p.set_paintable(Some(&gtk4::gdk::Texture::for_pixbuf(&iter.pixbuf())));
-                    }
-                    tick(pic, iter);
-                });
-            }
-            tick(pic.downgrade(), iter);
+            picker::animate(pic, iter);
         }
         Ok((anim.width(), anim.height()))
     }
@@ -2088,7 +1883,7 @@ impl ChatsView {
         let poster = |pic: &gtk4::Picture, bytes: &[u8]| {
             let Ok(tex) = gtk4::gdk::Texture::from_bytes(&glib::Bytes::from(bytes)) else { return };
             let (w, h) = (tex.width().max(1) as f64, tex.height().max(1) as f64);
-            let k = (360.0 / w).min(480.0 / h);
+            let k = (360.0 / w).min(480.0 / h).min(2.0);
             pic.set_size_request((w * k).round() as i32, (h * k).round() as i32);
             pic.set_paintable(Some(&tex));
         };
@@ -2097,7 +1892,7 @@ impl ChatsView {
             poster(&pic, &md.inline);
             pic.add_css_class("bubo-blur");
         } else if !md.thumb_id.is_empty() {
-            if let Some(bytes) = self.media_cache.borrow().get(&md.thumb_id).cloned() { poster(&pic, &bytes); } else {
+            if let Some(bytes) = self.media_cache.borrow_mut().get(&md.thumb_id).cloned() { poster(&pic, &bytes); } else {
                 let (tx, rx) = async_channel::bounded(1);
                 let (c, id, key) = (self.client.clone(), md.thumb_id.clone(), md.thumb_key.clone());
                 crate::rt::spawn(async move { let _ = tx.send(c.download_media(&id, &key).await).await; });
@@ -2120,8 +1915,9 @@ impl ChatsView {
         };
         overlay.set_cursor_from_name(Some("pointer"));
         let click = gtk4::GestureClick::builder().button(gtk4::gdk::BUTTON_PRIMARY).build();
-        let (me, md, ov) = (self.clone(), md.clone(), overlay.clone());
+        let (me, md, ov) = (Rc::downgrade(self), md.clone(), overlay.downgrade());
         click.connect_released(move |_, _, _, _| {
+            let (Some(me),Some(ov)) = (me.upgrade(),ov.upgrade()) else { return };
             if spinner.is_visible() { return; }
             if path.exists() { Self::play_video(ov.upcast_ref(), &path, &md); return; }
             spinner.set_visible(true); play.set_visible(false);
@@ -2207,14 +2003,14 @@ impl ChatsView {
         let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
 
         // Inline bytes (no download needed) — render or offer to save immediately.
-        if !md.inline.is_empty() {
-            if md.is_image() {
-                if let Ok(pic) = self.image_picture(&md.inline, Some(md)) {
+        if !md.inline.is_empty()
+            && md.is_image()
+                && let Ok(pic) = self.image_picture(&md.inline, Some(md)) {
                     holder.append(&pic);
                     // Inline bytes are a tiny (~50px) preview. Show it blurred as a placeholder and
                     // swap in the real image once the widget scrolls into (or near) the viewport.
                     if let Some((att_id, _)) = md.source() {
-                        if let Some(bytes) = self.media_cache.borrow().get(&att_id).cloned() {
+                        if let Some(bytes) = self.media_cache.borrow_mut().get(&att_id).cloned() {
                             if let Ok(full) = self.image_picture(&bytes, Some(md)) { holder.remove(&pic); holder.append(&full); }
                             return holder.upcast();
                         }
@@ -2223,18 +2019,17 @@ impl ChatsView {
                     }
                     return holder.upcast();
                 }
-            }
-        }
 
-        let btn = gtk4::Button::builder().label(&format!("{icon} {}", md.label())).css_classes(["flat"]).halign(gtk4::Align::Start).build();
+        let btn = gtk4::Button::builder().label(format!("{icon} {}", md.label())).css_classes(["flat"]).halign(gtk4::Align::Start).build();
         holder.append(&btn);
         let Some((att_id, key)) = md.source() else {
             btn.set_sensitive(false);
             btn.set_label(&format!("{icon} {} (not available)", md.label()));
             return holder.upcast();
         };
-        let (me, md, holder2, btn2) = (self.clone(), md.clone(), holder.clone(), btn.clone());
-        btn.connect_clicked(move |_| {
+        let (me, md, holder2) = (Rc::downgrade(self), md.clone(), holder.downgrade());
+        btn.connect_clicked(move |btn2| {
+            let (Some(me),Some(holder2)) = (me.upgrade(),holder2.upgrade()) else { return };
             btn2.set_sensitive(false);
             btn2.set_label(&format!("⏳ {}", md.label()));
             let (tx, rx) = async_channel::bounded(1);
@@ -2252,7 +2047,8 @@ impl ChatsView {
                                 Err(e) => { btn2.set_sensitive(true); btn2.set_label(&format!("🖼 {}", md.label())); me.toast.add_toast(adw::Toast::new(&format!("Could not show image: {e}"))); }
                             }
                         } else {
-                            match save_download(&md, &bytes) {
+                            let info = md.clone();
+                            match crate::rt::handle().spawn_blocking(move || save_download(&info,&bytes)).await.unwrap_or_else(|e| Err(e.into())) {
                                 Ok(path) => { btn2.set_label(&format!("✓ {}", md.label())); me.toast.add_toast(adw::Toast::new(&format!("Saved to {}", path.display()))); }
                                 Err(e) => { btn2.set_sensitive(true); btn2.set_label(&format!("📎 {}", md.label())); me.toast.add_toast(adw::Toast::new(&format!("Save failed: {e}"))); }
                             }
@@ -2362,7 +2158,8 @@ async fn prune_video_cache(dir: &std::path::Path) {
 fn save_download(md: &Media, bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
     let dir = directories::UserDirs::new().and_then(|d| d.download_dir().map(|p| p.to_path_buf())).unwrap_or_else(|| std::path::PathBuf::from("."));
     std::fs::create_dir_all(&dir)?;
-    let name = if md.name.is_empty() { format!("bubo-{}", &md.id[..md.id.len().min(8)]) } else { md.name.clone() };
+    let name = std::path::Path::new(&md.name).file_name().and_then(|s| s.to_str()).map(str::to_owned)
+        .unwrap_or_else(|| format!("bubo-{}",uuid::Uuid::new_v4()));
     let mut path = dir.join(&name);
     let (stem, ext) = match name.rsplit_once('.') { Some((s, e)) => (s.to_string(), format!(".{e}")), None => (name.clone(), String::new()) };
     let mut n = 1;

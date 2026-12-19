@@ -131,7 +131,30 @@ Google-account (emoji) pairing and message sync verified live end-to-end 2026-08
 - [x] Media: view inbound images inline, download files, send images/files (AES-GCM chunked)
 - [x] Spell checking in the composer (Preferences → Composing, or the composer's right-click menu)
 - [x] Spam filter for unknown numbers (Claude or Codex): flag, or mark read and archive, with review and undo
-- [ ] Reactions, replies, contacts / new conversation UI
+- [x] Reactions, contact picker, new conversations and quoted reply display
+- [x] Per-chat drafts, attachment staging, pending sends and manual recovery
+- [x] Archive browser, inbox unread count, pinned order and conversation paging
+- [x] Large standalone emoji, clickable HTTP(S) links, date separators and system notices
+- [x] KLIPY search, paging, recently sent GIFs and local favorites
+- [ ] Sending native quoted replies
+
+## Using the chat view
+
+**Ctrl+K** searches loaded chats by name, member or preview in the selected folder.
+**Ctrl+F** filters loaded messages in the open chat. Escape clears the filter.
+**Ctrl+N** starts a conversation and **Alt+Up/Down** moves between chats.
+The folder button switches between the inbox and archive. Right-click a chat to move it.
+Use **Load more chats** to request another page. The unread count covers loaded inbox chats.
+
+Files, pasted attachments and GIFs wait in the tray until you send. Bubo submits each
+attachment separately, then sends your text. If a part fails, retry or discard the remaining
+parts individually. Check the phone before retrying an uncertain delivery to avoid duplicates.
+Drafts and unsent parts live only in memory and disappear when Bubo exits or the session ends.
+
+Set a personal KLIPY API key in Preferences to search for GIFs. The star saves or removes a
+favorite locally. GIFs animate for up to ten seconds each time they become visible in a
+focused window, regardless of power profile. A quoted reply shows its original text once
+the original message has loaded.
 
 ## Licence
 

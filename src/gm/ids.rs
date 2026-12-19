@@ -8,12 +8,16 @@
 use crate::gm::proto::conversations::{Conversation, Message};
 
 fn fill(slot: &mut String, from: Option<&String>) {
-    if slot.is_empty() { if let Some(v) = from.filter(|v| !v.is_empty()) { slot.clone_from(v); } }
+    if slot.is_empty() && let Some(v) = from.filter(|v| !v.is_empty()) { slot.clone_from(v); }
 }
 
 pub fn conversation(c: &mut Conversation) {
     fill(&mut c.conversation_id, c.some_kind_of_group_id.as_ref().map(|g| &g.conversation_id));
     fill(&mut c.latest_message_id, c.latest_message_anoher_id.as_ref().map(|a| &a.message_id));
+}
+
+pub fn typing(data: &mut crate::gm::proto::events::TypingData) {
+    fill(&mut data.conversation_id, data.some_kind_of_group_id.as_ref().map(|g| &g.conversation_id));
 }
 
 pub fn message(m: &mut Message) {
@@ -28,6 +32,12 @@ mod tests {
 
     #[test]
     fn fills_empty_ids_from_structured_fields() {
+        let mut data = crate::gm::proto::events::TypingData {
+            some_kind_of_group_id: Some(SomeKindOfGroupId { conversation_id: "57".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        typing(&mut data);
+        assert_eq!(data.conversation_id, "57");
         let mut c = Conversation {
             some_kind_of_group_id: Some(SomeKindOfGroupId { conversation_id: "57".into(), ..Default::default() }),
             latest_message_anoher_id: Some(AnotherMessageId { message_id: "18220".into(), ..Default::default() }),

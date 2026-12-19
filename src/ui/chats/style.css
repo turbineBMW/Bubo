@@ -1,0 +1,40 @@
+.bubo-jumbo-1 { font-size: 4em; }
+.bubo-jumbo-2 { font-size: 3.25em; }
+.bubo-jumbo-3 { font-size: 2.5em; }
+.bubo-reactions.bare { margin-top: 2px; }
+.bubo-bubble { padding: 8px 12px; border-radius: 16px; }
+.bubo-me { background: var(--accent-bg-color); color: var(--accent-fg-color); }
+.bubo-them { background: alpha(currentColor, 0.08); }
+.bubo-image { border-radius: 16px; }
+.bubo-viewer { background: black; }
+.bubo-video-poster { background: alpha(currentColor, 0.15); }
+.bubo-play { padding: 14px; border-radius: 999px; }
+.bubo-blur { filter: blur(14px); }
+.bubo-entry-frame { border-radius: 18px; border: 1px solid color-mix(in srgb, currentColor var(--border-opacity), transparent); background: alpha(currentColor, 0.05); }
+.bubo-entry-frame:focus-within { border-color: var(--accent-bg-color); }
+.bubo-entry, .bubo-entry text { background: transparent; }
+/* the scrolled window otherwise reserves the scrollbar slider's 40px minimum, so an empty composer would start two lines tall */
+.bubo-entry-frame scrollbar, .bubo-entry-frame scrollbar slider { min-height: 0; }
+.bubo-gif-btn { font-size: 0.7em; font-weight: bold; padding: 0 6px; }
+.bubo-gif-tile { padding: 0; border-radius: 8px; }
+.bubo-gif-tile picture { border-radius: 8px; }
+.bubo-pending-tile { border-radius: 10px; }
+.bubo-pending-remove { margin: 4px; min-width: 22px; min-height: 22px; padding: 0; }
+.bubo-thread row { background: transparent; border: none; box-shadow: none; padding: 0; margin: 2px 0; }
+.bubo-meta { font-size: 0.8em; opacity: 0.7; }
+/* reaction chips straddle the bubble's bottom edge, ringed in the window colour */
+.bubo-reactions { margin: -10px 10px 0 10px; }
+.bubo-reaction { min-height: 0; min-width: 0; padding: 1px 7px; border-radius: 999px; font-size: 0.85em;
+                 background: color-mix(in srgb, currentColor 10%, var(--window-bg-color)); border: 2px solid var(--window-bg-color); }
+.bubo-reaction-mine { background: color-mix(in srgb, var(--accent-bg-color) 35%, var(--window-bg-color)); }
+.bubo-react-pick { font-size: 1.4em; min-width: 40px; min-height: 40px; padding: 0; }
+.bubo-react-pick.bubo-reaction-mine { background: alpha(var(--accent-bg-color), 0.35); }
+.bubo-snippet { opacity: 0.7; }
+.bubo-convs row { padding: 10px 10px; }
+.bubo-badge { background: var(--accent-bg-color); color: var(--accent-fg-color); border-radius: 999px;
+              min-width: 8px; min-height: 8px; padding: 2px; font-size: 0.65em; font-weight: bold;
+              border: 2px solid var(--window-bg-color); margin: -2px; }
+.navigation-sidebar row:selected .bubo-badge { border-color: transparent; }
+.bubo-update-btn { color: var(--accent-color); }
+.bubo-update-log { border-radius: 10px; border: 1px solid color-mix(in srgb, currentColor var(--border-opacity), transparent); background: alpha(currentColor, 0.05); }
+.bubo-update-log textview, .bubo-update-log textview text { background: transparent; }

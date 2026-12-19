@@ -188,19 +188,21 @@ impl Client {
     pub async fn connect(self: &Arc<Self>) -> Result<()> {
         if !self.is_paired() { bail!("not paired"); }
         self.refresh_token().await?;
-        self.listen_id.fetch_add(1, Ordering::SeqCst); // kill any previous listener
+        let generation = self.listen_id.fetch_add(1, Ordering::SeqCst) + 1;
         let me = self.clone();
-        tokio::spawn(async move { me.long_poll_loop(true).await; });
+        tokio::spawn(async move { me.listen(true, generation).await; });
         let me = self.clone();
-        tokio::spawn(async move { me.ack_loop().await; });
+        tokio::spawn(async move { me.ack_loop(generation).await; });
         let me = self.clone();
-        tokio::spawn(async move { me.ping_loop().await; });
+        tokio::spawn(async move { me.ping_loop(generation).await; });
         Ok(())
     }
 
     pub fn disconnect(&self) {
         self.listen_id.fetch_add(1, Ordering::SeqCst);
         self.session.cancel_all();
+        self.full_size_waiters.lock().unwrap().clear();
+        self.stream_open.store(false, Ordering::SeqCst);
     }
 
     async fn refresh_token(&self) -> Result<()> {
@@ -229,19 +231,22 @@ impl Client {
 
     async fn long_poll_loop(self: Arc<Self>, logged_in: bool) {
         let my_id = self.listen_id.fetch_add(1, Ordering::SeqCst) + 1;
+        self.listen(logged_in, my_id).await;
+    }
+
+    async fn listen(self: Arc<Self>, logged_in: bool, my_id: u64) {
         let listen_req_id = uuid::Uuid::new_v4().to_string();
         let mut errors = 0u64;
         let mut first = true;
         let mut disconnected_at: Option<std::time::Instant> = None;
         while self.listen_id.load(Ordering::SeqCst) == my_id {
-            if logged_in {
-                if let Err(e) = self.refresh_token().await {
+            if logged_in
+                && let Err(e) = self.refresh_token().await {
                     let fatal = e.to_string().contains("HTTP 401") || e.to_string().contains("HTTP 403") || e.to_string().contains("HTTP 404");
                     if fatal { self.emit(Event::ListenFatal(format!("token refresh: {e:#}"))); return; }
                     errors += 1; tracing::warn!(errors, "listen: token refresh: {e:#}"); self.emit(Event::ListenError(format!("token refresh: {e:#}")));
-                    tokio::time::sleep(Duration::from_secs((errors + 1) * 5)).await; continue;
+                    tokio::time::sleep(Duration::from_secs(((errors + 1) * 5).min(60))).await; continue;
                 }
-            }
             let payload = ReceiveMessagesRequest {
                 auth: Some(auth_message(listen_req_id.clone(), &self.token(), self.network())),
                 unknown: Some(receive_messages_request::UnknownEmptyObject2 { unknown: Some(receive_messages_request::UnknownEmptyObject1 {}) }),
@@ -250,7 +255,7 @@ impl Client {
             let open_started = std::time::Instant::now();
             let resp = match self.post(true, &http::url_receive_messages(self.is_google()), body).await {
                 Ok(r) => r,
-                Err(e) => { errors += 1; tracing::warn!(errors, "listen: open stream: {e:#}"); self.emit(Event::ListenError(e.to_string())); tokio::time::sleep(Duration::from_secs((errors + 1) * 5)).await; continue; }
+                Err(e) => { errors += 1; tracing::warn!(errors, "listen: open stream: {e:#}"); self.emit(Event::ListenError(e.to_string())); tokio::time::sleep(Duration::from_secs(((errors + 1) * 5).min(60))).await; continue; }
             };
             let status = resp.status().as_u16();
             if status == 401 || status == 403 {
@@ -258,7 +263,7 @@ impl Client {
                 self.emit(Event::ListenFatal(format!("HTTP {status}: {b}"))); return;
             } else if status >= 400 {
                 errors += 1; tracing::warn!(errors, status, "listen: open stream rejected"); self.emit(Event::ListenError(format!("HTTP {status}")));
-                tokio::time::sleep(Duration::from_secs((errors + 1) * 5)).await; continue;
+                tokio::time::sleep(Duration::from_secs(((errors + 1) * 5).min(60))).await; continue;
             }
             if self.listen_id.load(Ordering::SeqCst) != my_id { return; }
             errors = 0;
@@ -266,13 +271,14 @@ impl Client {
             self.stream_open.store(true, Ordering::SeqCst);
             self.stream_opened.notify_waiters();
             if logged_in {
-                if first { first = false; let me = self.clone(); tokio::spawn(async move { me.post_connect().await; }); }
+                if first { first = false; let me = self.clone(); tokio::spawn(async move { me.post_connect(my_id).await; }); }
                 else if disconnected_at.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(false) {
                     let me = self.clone(); tokio::spawn(async move { me.get_updates_after_gap().await; });
                 }
                 self.emit(Event::Connected);
             }
             self.read_stream(resp, my_id).await;
+            if self.listen_id.load(Ordering::SeqCst) != my_id { return; }
             self.stream_open.store(false, Ordering::SeqCst);
             disconnected_at = Some(std::time::Instant::now());
             tracing::info!(listen = my_id, lived_s = open_started.elapsed().as_secs(), "long poll closed");
@@ -284,6 +290,7 @@ impl Client {
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         let mut opened = false;
+        let mut scanner = FrameScanner::default();
         while let Some(chunk) = stream.next().await {
             if self.listen_id.load(Ordering::SeqCst) != my_id { return; }
             let chunk = match chunk { Ok(c) => c, Err(e) => { tracing::warn!("stream read: {e}"); return; } };
@@ -300,13 +307,17 @@ impl Client {
                 }
                 if i >= buf.len() { buf.clear(); break; }
                 if buf[i] == b']' { tracing::debug!("stream end marker"); return; }
-                match balanced_json(&buf[i..]) {
+                match scanner.scan(&buf[i..]) {
                     Some(len) => {
-                        let frame = buf[i..i + len].to_vec();
+                        self.handle_frame(&buf[i..i + len]);
+                        scanner = FrameScanner::default();
                         buf.drain(..i + len);
-                        self.handle_frame(&frame);
                     }
-                    None => { buf.drain(..i); break; }
+                    None => {
+                        if buf.len()-i > 32*1024*1024 { tracing::warn!("oversized incomplete stream frame"); return; }
+                        buf.drain(..i);
+                        break;
+                    }
                 }
             }
         }
@@ -398,7 +409,7 @@ impl Client {
             Some(update_events::Event::MessageEvent(m)) => {
                 for mut part in m.data { ids::message(&mut part); self.resolve_full_size(&part); self.emit(Event::Message { msg: part, is_old: msg.is_old }); }
             }
-            Some(update_events::Event::TypingEvent(t)) => { if !msg.is_old { if let Some(d) = t.data { self.emit(Event::Typing(d)); } } }
+            Some(update_events::Event::TypingEvent(t)) => { if !msg.is_old && let Some(mut d) = t.data { ids::typing(&mut d); self.emit(Event::Typing(d)); } }
             Some(update_events::Event::UserAlertEvent(a)) => {
                 if !msg.is_old {
                     let t = crate::gm::proto::events::AlertType::try_from(a.alert_type).unwrap_or_default();
@@ -453,10 +464,12 @@ impl Client {
 
     fn as_arc(&self) -> Arc<Self> { self.me.upgrade().expect("client dropped") }
 
-    async fn post_connect(self: Arc<Self>) {
+    async fn post_connect(self: Arc<Self>, generation:u64) {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        if self.listen_id.load(Ordering::SeqCst) != generation { return; }
         self.send_acks().await;
         tokio::time::sleep(Duration::from_secs(1)).await;
+        if self.listen_id.load(Ordering::SeqCst) != generation { return; }
         if let Err(e) = self.set_active_session().await { tracing::error!("set active session: {e:#}"); }
     }
 
@@ -471,8 +484,7 @@ impl Client {
         self.send_rpc(ActionType::GetUpdates, None::<EmptyArr>, SendOpts { request_id: Some(sid), omit_ttl: true, expect_response: false, ..Default::default() }).await.map(|_| ())
     }
 
-    async fn ack_loop(self: Arc<Self>) {
-        let my_id = self.listen_id.load(Ordering::SeqCst);
+    async fn ack_loop(self: Arc<Self>, my_id: u64) {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             if self.listen_id.load(Ordering::SeqCst) != my_id { return; }
@@ -494,8 +506,7 @@ impl Client {
     }
 
     /// Ping the phone every minute; report when it stops answering.
-    async fn ping_loop(self: Arc<Self>) {
-        let my_id = self.listen_id.load(Ordering::SeqCst);
+    async fn ping_loop(self: Arc<Self>, my_id: u64) {
         let mut failures = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -503,7 +514,8 @@ impl Client {
             let r = tokio::time::timeout(Duration::from_secs(60), self.send_rpc(ActionType::NotifyDittoActivity, Some(NotifyDittoActivityRequest { success: true }), SendOpts::default())).await;
             match r {
                 Ok(Ok(_)) => { if failures >= 4 { self.emit(Event::PhoneRespondingAgain); } failures = 0; }
-                _ => { failures += 1; if failures == 4 { self.emit(Event::PhoneNotResponding); } if failures == 2 { let _ = self.set_active_session().await; } }
+                _ => { failures += 1; if failures == 4 { self.emit(Event::PhoneNotResponding); }
+                    if failures == 2 { let _ = self.set_active_session().await; } }
             }
         }
     }
@@ -527,6 +539,11 @@ impl Client {
             ttl: opts.custom_ttl.unwrap_or(if opts.omit_ttl { 0 } else { ttl }),
             dest_registration_i_ds: dest.into_iter().collect(),
         };
+        struct Cancel<'a>(&'a Session, &'a str);
+        impl Drop for Cancel<'_> {
+            fn drop(&mut self) { self.0.cancel(self.1); }
+        }
+        let _cancel = opts.expect_response.then(|| Cancel(&self.session, &request_id));
         let rx = if opts.expect_response { Some(self.session.wait_for(&request_id)) } else { None };
         if opts.expect_response && !self.wait_stream_open(Duration::from_secs(15)).await {
             tracing::warn!(?action, %request_id, "sending with no open ReceiveMessages stream");
@@ -551,9 +568,12 @@ impl Client {
     // ───────────────────────────── typed API ─────────────────────────────
 
     pub async fn list_conversations(&self, count: i64, folder: list_conversations_request::Folder) -> Result<ListConversationsResponse> {
+        self.conversation_page(count, folder, None).await
+    }
+    pub async fn conversation_page(&self, count: i64, folder: list_conversations_request::Folder, cursor: Option<Cursor>) -> Result<ListConversationsResponse> {
         // The first fetch after connecting goes out as an "annotation" — mirrors the web client.
         let mt = if self.conversations_fetched.swap(true, Ordering::SeqCst) { MessageType::BugleMessage } else { MessageType::BugleAnnotation };
-        let req = ListConversationsRequest { count, folder: folder as i32, cursor: None };
+        let req = ListConversationsRequest { count, folder: folder as i32, cursor };
         let inc = self.send_rpc(ActionType::ListConversations, Some(req), SendOpts { message_type: mt, ..Default::default() }).await?.ok_or_else(|| anyhow!("no response"))?;
         let mut r: ListConversationsResponse = inc.decode()?;
         r.conversations.iter_mut().for_each(ids::conversation);
@@ -570,7 +590,9 @@ impl Client {
         Ok(r)
     }
     pub async fn send_text(&self, conversation_id: &str, participant_id: &str, text: &str, sim: Option<settings::SimPayload>) -> Result<()> {
-        let tmp = uuid::Uuid::new_v4().to_string();
+        self.send_text_id(conversation_id, participant_id, text, sim, uuid::Uuid::new_v4().to_string()).await
+    }
+    pub async fn send_text_id(&self, conversation_id: &str, participant_id: &str, text: &str, sim: Option<settings::SimPayload>, tmp: String) -> Result<()> {
         let req = SendMessageRequest {
             conversation_id: conversation_id.into(),
             message_payload: Some(MessagePayload {
@@ -582,20 +604,19 @@ impl Client {
         };
         accepted(self.call(ActionType::SendMessage, req, true).await?)
     }
-    /// Send an already-uploaded attachment, then the caption (if any) as a text message of its own.
-    /// The phone won't take both in one message: it keeps the text, drops the attachment and leaves
-    /// the message at "yet to send", which also holds up everything sent after it.
-    pub async fn send_media(&self, conversation_id: &str, participant_id: &str, media: conversations::MediaContent, caption: &str, sim: Option<settings::SimPayload>) -> Result<()> {
-        let tmp = uuid::Uuid::new_v4().to_string();
+    /// Captions must be separate sends. Combining them can stall the phone queue.
+    pub async fn send_media(&self, conversation_id: &str, participant_id: &str, media: conversations::MediaContent, tmp: String) -> Result<()> {
         let info = vec![conversations::MessageInfo { action_message_id: None, data: Some(conversations::message_info::Data::MediaContent(media)) }];
         let req = SendMessageRequest {
             conversation_id: conversation_id.into(),
             message_payload: Some(MessagePayload { tmp_id: tmp.clone(), conversation_id: conversation_id.into(), participant_id: participant_id.into(), tmp_id2: tmp.clone(), message_payload_content: None, message_info: info }),
-            sim_payload: sim.clone(), tmp_id: tmp, force_rcs: false, reply: None,
+            sim_payload: None, tmp_id: tmp, force_rcs: false, reply: None,
         };
-        accepted(self.call(ActionType::SendMessage, req, true).await?)?;
-        if caption.trim().is_empty() { return Ok(()); }
-        self.send_text(conversation_id, participant_id, caption, sim).await.context("sent the attachment, but not its text")
+        accepted(self.call(ActionType::SendMessage, req, true).await?)
+    }
+
+    pub async fn resend(&self, message_id: String) -> Result<()> {
+        self.send_rpc(ActionType::ResendMessage, Some(ResendMessageRequest { message_id }), SendOpts::default()).await.map(|_| ())
     }
 
     pub async fn mark_read(&self, conversation_id: &str, message_id: &str) -> Result<()> {
@@ -700,9 +721,8 @@ impl Client {
         if !fin.status().is_success() { bail!("upload finalize HTTP {}", fin.status()); }
         let mut raw = fin.bytes().await?.to_vec();
         // response may be base64
-        if raw.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=') && raw.len() % 4 == 0 {
-            if let Ok(dec) = B64.decode(&raw) { raw = dec; }
-        }
+        if raw.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=') && raw.len() % 4 == 0
+            && let Ok(dec) = B64.decode(&raw) { raw = dec; }
         let resp = UploadMediaResponse::decode(raw.as_slice())?;
         let media = resp.media.ok_or_else(|| anyhow!("no media in upload response"))?;
         let mt = media_format_for_mime(mime);
@@ -757,7 +777,7 @@ impl Client {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::balanced_json;
+    use super::FrameScanner;
     #[test]
     fn frames() {
         let body = br#"[[[null,null,null,[0]],[null,null,[]],[null,["id",19]]]]"#;
@@ -765,7 +785,7 @@ mod stream_tests {
         loop {
             while body[i] == b',' { i += 1; }
             if body[i] == b']' { break; }
-            let n = balanced_json(&body[i..]).unwrap();
+            let n = FrameScanner::default().scan(&body[i..]).unwrap();
             frames.push(std::str::from_utf8(&body[i..i + n]).unwrap().to_string());
             i += n;
         }
@@ -871,8 +891,12 @@ fn full_size_media(m: &conversations::Message, action_id: &str) -> Option<(Strin
 }
 
 /// The phone answers non-success when it won't send a message; make that an error.
+#[derive(Debug, thiserror::Error)]
+#[error("phone rejected the message (status {0})")]
+pub struct Rejected(pub i32);
+
 fn accepted(r: SendMessageResponse) -> Result<()> {
-    if r.status == send_message_response::Status::Success as i32 { Ok(()) } else { bail!("phone rejected the message (status {})", r.status) }
+    if r.status == send_message_response::Status::Success as i32 { Ok(()) } else { Err(Rejected(r.status).into()) }
 }
 
 /// Best-effort MediaFormats for a MIME type (covers the common cases; unknowns → *_UNSPECIFIED).
@@ -890,12 +914,45 @@ fn media_format_for_mime(mime: &str) -> conversations::MediaFormats {
     }
 }
 
-/// Length of the balanced JSON value at the start of `b`, or None if incomplete.
-fn balanced_json(b: &[u8]) -> Option<usize> {
-    let mut depth = 0i32; let mut in_str = false; let mut esc = false;
-    for (i, &c) in b.iter().enumerate() {
-        if in_str { if esc { esc = false } else if c == b'\\' { esc = true } else if c == b'"' { in_str = false } continue; }
-        match c { b'"' => in_str = true, b'[' | b'{' => depth += 1, b']' | b'}' => { depth -= 1; if depth == 0 { return Some(i + 1); } } _ => {} }
+/// Retain the scan offset and string escaping across network chunk boundaries.
+#[derive(Default)]
+struct FrameScanner {
+    offset: usize,
+    depth: i32,
+    quoted: bool,
+    escape: bool,
+}
+
+impl FrameScanner {
+    fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
+        for &b in &bytes[self.offset..] {
+            self.offset += 1;
+            if self.quoted {
+                if self.escape { self.escape = false; }
+                else if b == b'\\' { self.escape = true; }
+                else if b == b'"' { self.quoted = false; }
+                continue;
+            }
+            match b {
+                b'"' => self.quoted = true,
+                b'[' | b'{' => self.depth += 1,
+                b']' | b'}' => {
+                    self.depth -= 1;
+                    if self.depth == 0 { return Some(self.offset); }
+                }
+                _ => {}
+            }
+        }
+        None
     }
-    None
+}
+
+#[test]
+fn frames_across_every_split() {
+    let frame = br#"["a\"[b]",{"key":[1,2]}]"#;
+    for i in 0..frame.len() {
+        let mut scanner = FrameScanner::default();
+        assert_eq!(scanner.scan(&frame[..i]), None);
+        assert_eq!(scanner.scan(frame), Some(frame.len()));
+    }
 }
