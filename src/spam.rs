@@ -337,7 +337,7 @@ impl Log {
     pub fn save(&self) {
         let p = log_path();
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        if let Err(e) = serde_json::to_vec_pretty(self).map_err(anyhow::Error::from).and_then(|b| std::fs::write(&p, b).map_err(Into::into)) {
+        if let Err(e) = serde_json::to_vec_pretty(self).map_err(anyhow::Error::from).and_then(|b| crate::storage::write_private(&p, &b).map_err(Into::into)) {
             tracing::warn!("saving spam log: {e:#}");
         }
     }

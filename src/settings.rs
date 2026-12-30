@@ -121,18 +121,17 @@ impl Settings {
             .is_some_and(|v| v.get("transparent_sidebar").is_some());
         if migrated { return false; }
         // Only a followed theme was ever applied.
-        if self.follow_omarchy_theme {
-            if let Some(opacity) = theme_opacity().filter(|o| *o < 1.0) {
+        if self.follow_omarchy_theme
+            && let Some(opacity) = theme_opacity().filter(|o| *o < 1.0) {
                 self.transparent_sidebar = true;
                 self.sidebar_opacity = opacity;
             }
-        }
         true
     }
     pub fn save(&self) {
         let p = path();
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        if let Err(e) = serde_json::to_vec_pretty(self).map_err(anyhow::Error::from).and_then(|b| std::fs::write(&p, b).map_err(Into::into)) {
+        if let Err(e) = serde_json::to_vec_pretty(self).map_err(anyhow::Error::from).and_then(|b| crate::storage::write_private(&p, &b).map_err(Into::into)) {
             tracing::warn!("saving settings: {e:#}");
         }
     }

@@ -67,13 +67,26 @@ impl Session {
         let mut a = self.acks.lock().unwrap();
         if !a.iter().any(|x| x == id) { a.push(id.to_string()); }
     }
-    pub fn take_acks(&self) -> Vec<String> { std::mem::take(&mut *self.acks.lock().unwrap()) }
+    pub fn take_acks(&self) -> Vec<String> { let mut a = self.acks.lock().unwrap();
+        let count = a.len().min(1024);
+        a.drain(..count).collect() }
     pub fn requeue_acks(&self, mut ids: Vec<String>) {
         let mut a = self.acks.lock().unwrap();
-        if ids.len() + a.len() <= 1024 { ids.append(&mut a); *a = ids; }
+        ids.append(&mut a); *a = ids;
     }
 }
 
 pub fn auth_message(request_id: String, token: &[u8], network: &str) -> authentication::AuthMessage {
     authentication::AuthMessage { request_id, network: network.into(), tachyon_auth_token: token.to_vec(), config_version: Some(crate::gm::auth::config_version()) }
+}
+
+#[test]
+fn failed_batch_survives_new_acks() {
+    let s = Session::default();
+    for i in 0..1024 { s.queue_ack(&i.to_string()); }
+    let batch = s.take_acks();
+    s.queue_ack("new");
+    s.requeue_acks(batch);
+    assert_eq!(s.take_acks().len(), 1024);
+    assert_eq!(s.take_acks(), ["new"]);
 }

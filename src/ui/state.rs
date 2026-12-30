@@ -1,8 +1,10 @@
 //! Plain-data view of conversations and messages, kept on the GTK thread.
 use crate::gm::proto::conversations::{Conversation, Message, message_info};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Msg {
+    pub reply_to: Option<String>,
+    pub local: Option<Delivery>,
     pub id: String,
     pub tmp_id: String,
     pub conversation_id: String,
@@ -23,7 +25,7 @@ pub struct Msg {
     pub reactions: Vec<Reaction>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Reaction {
     pub emoji: String,
     /// Who reacted with it; ours shows up under one of the conversation's `self_ids`.
@@ -50,6 +52,8 @@ impl Msg {
         }
         let sp = m.sender_participant.as_ref();
         Self {
+            reply_to: m.reply_message.as_ref().map(|r| r.message_id.clone()).filter(|id| !id.is_empty()),
+            local: None,
             id: m.message_id.clone(), tmp_id: m.tmp_id.clone(), conversation_id: m.conversation_id.clone(),
             from_me: sp.map(|p| p.is_me).unwrap_or(false),
             sender: sp.map(|p| if !p.first_name.is_empty() { p.first_name.clone() } else if !p.full_name.is_empty() { p.full_name.clone() } else { p.formatted_number.clone() }).unwrap_or_default(),
@@ -67,7 +71,7 @@ impl Msg {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Media {
     pub id: String,
     pub key: Vec<u8>,
@@ -94,8 +98,10 @@ impl Media {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Conv {
+    pub pinned: bool,
+    pub read_only: bool,
     pub id: String,
     pub name: String,
     pub snippet: String,
@@ -124,7 +130,7 @@ pub struct Conv {
     pub archived: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub id: String,
     pub name: String,
@@ -137,6 +143,7 @@ impl Conv {
     pub fn from_proto(c: &Conversation) -> Self {
         let lm = c.latest_message.as_ref();
         Self {
+            pinned: c.pinned, read_only: c.read_only,
             id: c.conversation_id.clone(), name: c.name.clone(),
             snippet: lm.map(|m| m.display_content.clone()).unwrap_or_default(),
             last_from_me: lm.map(|m| m.from_me != 0).unwrap_or(false),
@@ -177,3 +184,6 @@ pub fn fmt_time(ts_us: i64) -> String {
     let fmt = if dt.ymd() == now.ymd() { "%H:%M" } else if dt.year() == now.year() { "%-d %b" } else { "%-d %b %Y" };
     dt.format(fmt).map(|s| s.to_string()).unwrap_or_default()
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Delivery { Queued, Uploading, Sending, Accepted, Failed, Unknown }

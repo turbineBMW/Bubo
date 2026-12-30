@@ -56,6 +56,13 @@ message SignInGaiaRequest {
         }
         DeviceID deviceID = 1;
         Data someData = 36 [(pblite.pblite_binary) = true];
+        BotGuardToken botGuardToken = 39; // only when Google asks for it with TachyonError 49
+    }
+    message BotGuardToken {
+        string snapshot = 1;
+        bytes salt = 2; // the UUID text the bindings were hashed with
+        int32 unknownInt3 = 3; // 1
+        int32 isRetry = 4;
     }
     AuthMessage authMessage = 1;
     Inner inner = 2;

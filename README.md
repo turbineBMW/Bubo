@@ -131,7 +131,30 @@ Google-account (emoji) pairing and message sync verified live end-to-end 2026-08
 - [x] Media: view inbound images inline, download files, send images/files (AES-GCM chunked)
 - [x] Spell checking in the composer (Preferences → Composing, or the composer's right-click menu)
 - [x] Spam filter for unknown numbers (Claude or Codex): flag, or mark read and archive, with review and undo
-- [ ] Reactions, replies, contacts / new conversation UI
+- [x] Reactions, contact picker, new conversations and quoted reply display
+- [x] Per-chat drafts, attachment staging, pending sends and manual recovery
+- [x] Archive browser, inbox unread count, pinned order and conversation paging
+- [x] Large standalone emoji, clickable HTTP(S) links, date separators and system notices
+- [x] KLIPY search, paging, recently sent GIFs and local favorites
+- [ ] Sending native quoted replies
+
+## Using the chat view
+
+**Ctrl+K** searches loaded chats by name, member or preview in the selected folder.
+**Ctrl+F** filters loaded messages in the open chat. Escape clears the filter.
+**Ctrl+N** starts a conversation and **Alt+Up/Down** moves between chats.
+The folder button switches between the inbox and archive. Right-click a chat to move it.
+Use **Load more chats** to request another page. The unread count covers loaded inbox chats.
+
+Files, pasted attachments and GIFs wait in the tray until you send. Bubo submits each
+attachment separately, then sends your text. If a part fails, retry or discard the remaining
+parts individually. Check the phone before retrying an uncertain delivery to avoid duplicates.
+Drafts and unsent parts live only in memory and disappear when Bubo exits or the session ends.
+
+Set a personal KLIPY API key in Preferences to search for GIFs. The star saves or removes a
+favorite locally. GIFs animate for up to ten seconds each time they become visible in a
+focused window, regardless of power profile. A quoted reply shows its original text once
+the original message has loaded.
 
 ## Licence
 
@@ -147,6 +170,16 @@ If you consider the proto files copyrightable expression, treat `proto/` as AGPL
   redirect). Harvesting cookies at the sign-in redirect gives `SAPISID` but not `OSID`, and
   config then 401s to `ServiceLogin?...osid=1`. So we let /web load and poll the jar until both
   `SAPISID` and `OSID` are present.
+- **The signed-out page is under /web too.** `/web/authentication` moves itself to `/web/welcome`
+  before sign-in, so a `/web` URL doesn't mean signed in. The wait for `OSID` only counts time
+  with `SAPISID` present and the app page open; counting from the first `/web` load ran it out
+  while the user was still typing, and harvested the jar just before `OSID` arrived.
+- **`SignInGaia` 403 with `TachyonError",[49]` means "prove you're a browser".** Google has sent it
+  to some accounts since December 2026; the text is the same as a plain permission error, so only
+  the code tells. Signing in again doesn't help. `ui/botguard.rs` runs Google's own BotGuard script
+  in a hidden, cookie-less WebView and `SignInGaia` is retried once with the token in field 39,
+  under the WebView's real user agent. `bubo login` has no WebView, so it can't do this. Check the
+  script still works with `cargo test live_mint -- --ignored`.
 - **The live web app is a rival pairing client.** Once messages/web boots, its JS starts its own
   UKEY2 handshake. If ours is in flight at the same time, the phone reports `NOT_LATEST_ATTEMPT`
   (error 13/10) and shows the web app's emoji, not ours. Fix: fully tear down the WebView, then

@@ -32,19 +32,22 @@ pub struct Notifier {
     live: RefCell<HashMap<u32, Live>>,
     /// Activation token the daemon sent just before an ActionInvoked, keyed by notification id.
     tokens: RefCell<HashMap<u32, String>>,
-    on_open: RefCell<Option<Box<dyn Fn(&str, Option<String>)>>>,
+    subscriptions: RefCell<Vec<gio::SignalSubscription>>,
+    on_open: RefCell<Option<OpenHandler>>,
 }
+
+type OpenHandler = Box<dyn Fn(&str, Option<String>)>;
 
 impl Notifier {
     pub fn new() -> Option<Rc<Self>> {
         let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).map_err(|e| tracing::warn!("session bus: {e}")).ok()?;
-        let me = Rc::new(Self { conn, by_conv: Default::default(), live: Default::default(), tokens: Default::default(), on_open: Default::default() });
-                for sig in ["ActivationToken", "ActionInvoked", "NotificationClosed"] {
+        let me = Rc::new(Self { conn, subscriptions: Default::default(), by_conv: Default::default(), live: Default::default(), tokens: Default::default(), on_open: Default::default() });
+        for sig in ["ActivationToken", "ActionInvoked", "NotificationClosed"] {
             let weak = Rc::downgrade(&me);
-            #[allow(deprecated)]
-            me.conn.signal_subscribe(Some(BUS), Some(BUS), Some(sig), Some(PATH), None, gio::DBusSignalFlags::NONE, move |_, _, _, _, name, params| {
-                if let Some(me) = weak.upgrade() { me.on_signal(name, params); }
+            let subscription = me.conn.subscribe_to_signal(Some(BUS), Some(BUS), Some(sig), Some(PATH), None, gio::DBusSignalFlags::NONE, move |signal| {
+                if let Some(me) = weak.upgrade() { me.on_signal(signal.signal_name, signal.parameters); }
             });
+            me.subscriptions.borrow_mut().push(subscription);
         }
         Some(me)
     }
@@ -123,7 +126,7 @@ fn copy_to_clipboard(text: &str) {
     use std::process::{Command, Stdio};
     let ok = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .and_then(|mut c| { c.stdin.take().unwrap().write_all(text.as_bytes())?; c.wait() }).map(|s| s.success()).unwrap_or(false);
-    if !ok { if let Some(d) = gtk4::gdk::Display::default() { d.clipboard().set_text(text); } }
+    if !ok && let Some(d) = gtk4::gdk::Display::default() { d.clipboard().set_text(text); }
 }
 
 /// Guess a one-time passcode: a 4–8 digit run (optionally split once, like `123-456`) in a

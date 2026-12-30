@@ -128,7 +128,8 @@ impl MediaCrypto {
         use aes_gcm::{Aes256Gcm, KeyInit, aead::{Aead, Payload}};
         if data.is_empty() { return Ok(vec![]); }
         if data[0] != 0 { bail!("media: bad header byte {}", data[0]); }
-        let chunk = 1usize << data[1];
+        let Some(&shift) = data.get(1) else { bail!("media: missing chunk size") };
+        let chunk = 1usize.checked_shl(shift.into()).filter(|n| *n >= 28).ok_or_else(|| anyhow::anyhow!("media: invalid chunk size"))?;
         let body = &data[2..];
         let gcm = Aes256Gcm::new(self.key.as_slice().into());
         let mut out = Vec::with_capacity(body.len());
@@ -137,6 +138,7 @@ impl MediaCrypto {
         while i < body.len() {
             let end = (i + chunk).min(body.len());
             let last = end == body.len();
+            if end - i < 28 { bail!("media: truncated chunk"); }
             let (nonce, ct) = body[i..end].split_at(12);
             let pt = gcm.decrypt(nonce.into(), Payload { msg: ct, aad: &Self::aad(index, last) }).map_err(|_| anyhow::anyhow!("media chunk {index} decrypt failed"))?;
             out.extend_from_slice(&pt);
@@ -182,5 +184,13 @@ mod tests {
         let k = RefreshKey::generate();
         assert_eq!(k.public_der().unwrap().len(), 91);
         assert!(k.sign_refresh("x", 1).unwrap().len() >= 68);
+    }
+}
+
+#[test]
+fn malformed_chunks_are_errors() {
+    let media = MediaCrypto { key: [0; 32] };
+    for data in [&[0][..], &[0, 64], &[0, 16, 1], &[0, 1]] {
+        assert!(media.decrypt(data).is_err());
     }
 }

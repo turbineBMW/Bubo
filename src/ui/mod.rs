@@ -1,5 +1,6 @@
 //! libadwaita UI. All state lives on the GTK thread; the protocol client runs on tokio
 //! and reports back through an async-channel drained by a glib-local future.
+mod botguard;
 mod chats;
 mod cursor;
 mod login;
@@ -70,14 +71,15 @@ fn start_pairing(win: &adw::ApplicationWindow, stack: &gtk4::Stack, auth: gm::au
 
     // The sign-in WebView, built only when needed (it is heavy, and usually not needed on a re-pair).
     let show_login: Rc<dyn Fn()> = {
-        let (client, stack, ptx) = (client.clone(), stack.clone(), ptx.clone());
+        let (client, stack, ptx, page) = (client.clone(), stack.clone(), ptx.clone(), emoji_page.clone());
         Rc::new(move || {
             drop_page(&stack, "login");
             let login_page = login::LoginPage::new({
-                let (client, stack, ptx) = (client.clone(), stack.clone(), ptx.clone());
+                let (client, stack, ptx, page) = (client.clone(), stack.clone(), ptx.clone(), page.clone());
                 move |cookies| {
                     tracing::info!("got Google session cookies");
                     client.auth.lock().unwrap().cookies = cookies;
+                    page.signing_in();
                     stack.set_visible_child_name("emoji");
                     // Tear the WebView down — but not from inside its own callback, or WebKit segfaults.
                     let stack2 = stack.clone();
@@ -118,10 +120,16 @@ fn start_pairing(win: &adw::ApplicationWindow, stack: &gtk4::Stack, auth: gm::au
                         tracing::warn!("re-pair with saved cookies failed ({e}); falling back to sign-in");
                         used_saved_cookies = false;
                         show_login2();
+                    } else if !saw_emoji && cookies_dead {
+                        // The same cookies would only fail again.
+                        tracing::warn!("pairing failed, cookies rejected: {e}");
+                        let show_login = show_login2.clone();
+                        ep.error_with_retry(&e, "Sign in again", move || show_login());
                     } else {
+                        tracing::warn!("pairing failed: {e}");
                         let (client, ptx, ep2) = (client2.clone(), ptx2.clone(), ep.clone());
                         saw_emoji = false;
-                        ep.error_with_retry(&e, move || { ep2.signing_in(); login::run_gaia_pairing(client.clone(), ptx.clone()); });
+                        ep.error_with_retry(&e, "Try again", move || { ep2.signing_in(); login::run_gaia_pairing(client.clone(), ptx.clone()); });
                     }
                 }
             }
@@ -201,7 +209,7 @@ pub fn clear_avatar_cache() { chats::clear_avatar_cache(); }
 fn reset(win: &adw::ApplicationWindow, stack: &gtk4::Stack, client: &std::sync::Arc<gm::client::Client>) {
     client.disconnect();
     chats::clear_avatar_cache();
-    if let Err(e) = std::fs::remove_file(gm::auth::path()) { if e.kind() != std::io::ErrorKind::NotFound { tracing::warn!("removing auth: {e:#}"); } }
+    if let Err(e) = std::fs::remove_file(gm::auth::path()) && e.kind() != std::io::ErrorKind::NotFound { tracing::warn!("removing auth: {e:#}"); }
     for p in ["chats", "fatal", "connecting"] { drop_page(stack, p); }
     let spinner = adw::StatusPage::builder().title("Signing out…").build();
     spinner.set_child(Some(&adw::Spinner::new()));
