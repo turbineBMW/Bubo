@@ -170,6 +170,16 @@ If you consider the proto files copyrightable expression, treat `proto/` as AGPL
   redirect). Harvesting cookies at the sign-in redirect gives `SAPISID` but not `OSID`, and
   config then 401s to `ServiceLogin?...osid=1`. So we let /web load and poll the jar until both
   `SAPISID` and `OSID` are present.
+- **The signed-out page is under /web too.** `/web/authentication` moves itself to `/web/welcome`
+  before sign-in, so a `/web` URL doesn't mean signed in. The wait for `OSID` only counts time
+  with `SAPISID` present and the app page open; counting from the first `/web` load ran it out
+  while the user was still typing, and harvested the jar just before `OSID` arrived.
+- **`SignInGaia` 403 with `TachyonError",[49]` means "prove you're a browser".** Google has sent it
+  to some accounts since December 2026; the text is the same as a plain permission error, so only
+  the code tells. Signing in again doesn't help. `ui/botguard.rs` runs Google's own BotGuard script
+  in a hidden, cookie-less WebView and `SignInGaia` is retried once with the token in field 39,
+  under the WebView's real user agent. `bubo login` has no WebView, so it can't do this. Check the
+  script still works with `cargo test live_mint -- --ignored`.
 - **The live web app is a rival pairing client.** Once messages/web boots, its JS starts its own
   UKEY2 handshake. If ours is in flight at the same time, the phone reports `NOT_LATEST_ATTEMPT`
   (error 13/10) and shows the web app's emoji, not ours. Fix: fully tear down the WebView, then

@@ -125,7 +125,7 @@ async fn cli_login() -> anyhow::Result<()> {
     auth.cookies = line.trim().trim_start_matches("Cookie:").trim().split(';').filter_map(|kv| kv.trim().split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
     if !auth.has_cookies() { anyhow::bail!("no SAPISID cookie in that header — are you signed in?"); }
     let (client, events) = gm::client::Client::new(auth)?;
-    let (emoji, ps) = client.start_gaia_pairing().await?;
+    let (emoji, ps) = client.start_gaia_pairing(None).await?;
     println!("\n    Tap this emoji on your phone:   {emoji}\n");
     let id = client.finish_gaia_pairing(ps).await?;
     println!("paired with {id}; saved {}", gm::auth::path().display());

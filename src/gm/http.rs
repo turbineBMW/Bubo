@@ -109,16 +109,25 @@ pub enum Body { Proto(Vec<u8>), PbLite(Vec<u8>) }
 pub fn body_proto<M: Message>(m: &M) -> Body { Body::Proto(m.encode_to_vec()) }
 pub fn body_pblite<M: ReflectMessage>(m: &M) -> Result<Body> { Ok(Body::PbLite(crate::gm::pblite::encode(m)?)) }
 
+/// Send as the browser called `user_agent` instead. The client hints describe Chrome, so they go.
+fn set_browser(h: &mut HeaderMap, user_agent: &str) -> Result<()> {
+    h.insert("user-agent", user_agent.parse().context("user agent")?);
+    for k in ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"] { h.remove(k); }
+    Ok(())
+}
+
 /// POST with retries on 5xx; returns raw response. `cookies` = (Cookie, Authorization) for Google-account sessions.
-pub async fn post(cli: &reqwest::Client, url: &str, body: Body, cookies: Option<(String, String)>) -> Result<reqwest::Response> {
+pub async fn post(cli: &reqwest::Client, url: &str, body: Body, cookies: Option<(String, String)>, user_agent: Option<&str>) -> Result<reqwest::Response> {
     let (ct, bytes) = match body { Body::Proto(b) => (CT_PROTOBUF, b), Body::PbLite(b) => (CT_PBLITE, b) };
+    let mut headers = relay_headers(Some(ct));
+    if let Some(ua) = user_agent { set_browser(&mut headers, ua)?; }
     let mut attempt = 0;
     let started = std::time::Instant::now();
     let path = url.rsplit('/').next().unwrap_or(url);
     loop {
         attempt += 1;
         let t0 = std::time::Instant::now();
-        let mut req = cli.post(url).headers(relay_headers(Some(ct))).body(bytes.clone());
+        let mut req = cli.post(url).headers(headers.clone()).body(bytes.clone());
         if let Some((c, a)) = &cookies { req = req.header("cookie", c).header("authorization", a); }
         let resp = match req.send().await {
             Ok(r) => r,

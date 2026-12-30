@@ -6,6 +6,7 @@ use crate::gm::client::{Client, SendOpts};
 use crate::gm::events::Event;
 use crate::gm::http;
 use crate::gm::proto::authentication::*;
+use crate::gm::proto::config::Config;
 use crate::gm::proto::rpc::{ActionType, MessageType};
 use crate::gm::proto::ukey::*;
 use crate::gm::session::auth_message;
@@ -123,22 +124,57 @@ fn java_hash(b: &[u8]) -> i32 { b.iter().fold(1i32, |h, &x| h.wrapping_mul(31).w
 /// Field 8 of GaiaPairingRequestContainer. The phone checks for this exact text on CLIENT_FINISHED.
 const PRIVATE_API_CONFIRMATION: &str = "This is an undocumented API. Use or access of undocumented Google APIs without express authorization is prohibited per the Google API Terms of Service (https://developers.google.com/terms).";
 
+/// Google wants a BotGuard token before it signs this account in (`TachyonError [49]`, sent to
+/// some accounts since Dec 2026). Carries what is needed to make one.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Google asked for a BotGuard security check")]
+pub struct BotGuardNeeded { pub email: String, pub request_key: String }
+
+/// A BotGuard token, and the browser that made it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotGuardProof { pub token: String, pub salt: String, pub user_agent: String }
+
+/// Whether an error from `http::parse` is `TachyonError [49]`. It has the same status and message
+/// as a plain permission error; only the code tells them apart.
+fn wants_botguard(e: &anyhow::Error) -> bool { e.to_string().replace(' ', "").contains("TachyonError\",[49]") }
+
+/// The account email and BotGuard request key in `/web/config`.
+fn botguard_params(cfg: &Config) -> Option<BotGuardNeeded> {
+    use crate::gm::proto::config::config::wrapped_flag::value::Value;
+    let email = cfg.device_info.as_ref().map(|d| d.email.clone()).filter(|e| !e.is_empty())?;
+    let flag = cfg.more_flags.as_ref()?.wrapped_flags.iter().find(|f| f.key == "E7HgEf")?;
+    match flag.value.as_ref()?.value.as_ref()? {
+        Value::StrVal(k) => Some(BotGuardNeeded { email, request_key: k.clone() }),
+        _ => None,
+    }
+}
+
 impl Client {
     fn base_sign_in(&self) -> Result<SignInGaiaRequest> {
         let sid = self.auth.lock().unwrap().session_id.clone().ok_or_else(|| anyhow!("no session id; fetch config first"))?;
         let hex: String = sid.chars().filter(|c| *c != '-').collect();
         Ok(SignInGaiaRequest {
             auth_message: Some(auth_message(uuid::Uuid::new_v4().to_string(), &[], GOOGLE_NETWORK)),
-            inner: Some(sign_in_gaia_request::Inner { device_id: Some(sign_in_gaia_request::inner::DeviceId { unknown_int1: 3, device_id: format!("messages-web-{hex}") }), some_data: None }),
+            inner: Some(sign_in_gaia_request::Inner { device_id: Some(sign_in_gaia_request::inner::DeviceId { unknown_int1: 3, device_id: format!("messages-web-{hex}") }), some_data: None, bot_guard_token: None }),
             unknown_int3: 0, network: GOOGLE_NETWORK.into(),
         })
     }
 
-    async fn sign_in_gaia(&self) -> Result<SignInGaiaResponse> {
+    async fn sign_in_gaia(&self, cfg: &Config, proof: Option<&BotGuardProof>) -> Result<SignInGaiaResponse> {
         let mut req = self.base_sign_in()?;
         let key = self.auth.lock().unwrap().refresh_key.public_der()?;
         req.inner.as_mut().unwrap().some_data = Some(sign_in_gaia_request::inner::Data { some_data: key });
-        let resp: SignInGaiaResponse = http::parse(self.post(false, &http::url_sign_in_gaia(), http::body_pblite(&req)?).await?).await?;
+        req.inner.as_mut().unwrap().bot_guard_token = proof.map(|p| sign_in_gaia_request::BotGuardToken { snapshot: p.token.clone(), salt: p.salt.clone().into_bytes(), unknown_int3: 1, is_retry: 1 });
+        let resp = self.post_as(false, &http::url_sign_in_gaia(), http::body_pblite(&req)?, proof.map(|p| p.user_agent.as_str())).await?;
+        let resp: SignInGaiaResponse = match http::parse(resp).await {
+            Err(e) if wants_botguard(&e) => {
+                tracing::warn!(with_token = proof.is_some(), "SignInGaia: {e}");
+                if proof.is_some() { bail!("Google did not accept Bubo's BotGuard security check"); }
+                return Err(match botguard_params(cfg) { Some(need) => need.into(), None => anyhow!("Google asked for a BotGuard security check, but /web/config lacks the key for it") });
+            }
+            r => r?,
+        };
         let dev = resp.device_data.as_ref().and_then(|d| d.device_wrapper.as_ref()).and_then(|w| w.device.clone()).ok_or_else(|| anyhow!("SignInGaia: no device in response"))?;
         {
             let mut a = self.auth.lock().unwrap();
@@ -151,10 +187,11 @@ impl Client {
     }
 
     /// Phase 1: sign in, pick the phone, run CLIENT_INIT. Returns the emoji to show the user.
-    pub async fn start_gaia_pairing(self: &Arc<Self>) -> Result<(String, PairingSession)> {
+    /// Fails with `BotGuardNeeded` if Google wants a token; make one and call again with it.
+    pub async fn start_gaia_pairing(self: &Arc<Self>, proof: Option<BotGuardProof>) -> Result<(String, PairingSession)> {
         if !self.auth.lock().unwrap().has_cookies() { bail!("Google-account pairing needs browser cookies (SAPISID)"); }
-        self.fetch_config().await.context("fetching web config")?;
-        let resp = self.sign_in_gaia().await.context("SignInGaia")?;
+        let cfg = self.fetch_config().await.context("fetching web config")?;
+        let resp = self.sign_in_gaia(&cfg, proof.as_ref()).await.context("SignInGaia")?;
         let dd = resp.device_data.unwrap_or_default();
         let mut primaries: Vec<(String, u64, i64)> = dd.unknown_items2.iter().filter(|d| d.unknown_int4 == 1).map(|d| (d.dest_or_source_uuid.clone(), d.unknown_big_int7, 0)).collect();
         for d in &dd.unknown_items3 { if let Some(p) = primaries.iter_mut().find(|p| p.0 == d.dest_or_source_uuid) { p.2 = d.unknown_timestamp_microseconds; } }
@@ -234,5 +271,33 @@ impl Client {
     pub(crate) async fn unpair_gaia(&self) -> Result<()> {
         let id = self.auth.lock().unwrap().pairing_id.clone().unwrap_or_default();
         self.send_rpc(ActionType::UnpairGaiaPairing, Some(RevokeGaiaPairingRequest { pairing_attempt_id: id }), SendOpts { expect_response: false, ..Default::default() }).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod botguard_tests {
+    use super::*;
+
+    #[test]
+    fn only_code_49_wants_a_token() {
+        let err = |code: &str| anyhow!("https://x: HTTP 403 Forbidden The caller does not have permission [[7,\"The caller does not have permission\",[[\"type.googleapis.com/google.internal.communications.instantmessaging.v1.TachyonError\",[{code}]]]]]");
+        assert!(wants_botguard(&err("49")));
+        assert!(!wants_botguard(&err("4")));
+        assert!(!wants_botguard(&err("490")));
+    }
+
+    #[test]
+    fn params_come_from_config() {
+        let cfg: Config = crate::gm::pblite::decode(br#"["1","s",[],[[["YrprNe",[null,240]],["E7HgEf",[null,null,"key"]]]],[null,"a@b.c","0","id"]]"#).unwrap();
+        let p = botguard_params(&cfg).unwrap();
+        assert_eq!((p.email.as_str(), p.request_key.as_str()), ("a@b.c", "key"));
+        assert!(botguard_params(&Config::default()).is_none());
+    }
+
+    #[test]
+    fn token_goes_in_field_39() {
+        let inner = sign_in_gaia_request::Inner { bot_guard_token: Some(sign_in_gaia_request::BotGuardToken { snapshot: "!t".into(), salt: b"AB".to_vec(), unknown_int3: 1, is_retry: 1 }), ..Default::default() };
+        let j: serde_json::Value = serde_json::from_slice(&crate::gm::pblite::encode(&SignInGaiaRequest { inner: Some(inner), ..Default::default() }).unwrap()).unwrap();
+        assert_eq!(j[1][38], serde_json::json!(["!t", "QUI=", 1, 1]));
     }
 }

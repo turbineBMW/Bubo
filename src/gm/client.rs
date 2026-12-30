@@ -95,10 +95,12 @@ impl Client {
     pub(crate) fn is_google(&self) -> bool { self.auth.lock().unwrap().is_google() }
     fn network(&self) -> &'static str { self.auth.lock().unwrap().network() }
     /// POST through the relay, attaching Google cookies when we have them and absorbing any refreshed ones.
-    pub(crate) async fn post(&self, long_poll: bool, url: &str, body: http::Body) -> Result<reqwest::Response> {
+    pub(crate) async fn post(&self, long_poll: bool, url: &str, body: http::Body) -> Result<reqwest::Response> { self.post_as(long_poll, url, body, None).await }
+    /// `post`, but presenting `user_agent` as the browser.
+    pub(crate) async fn post_as(&self, long_poll: bool, url: &str, body: http::Body, user_agent: Option<&str>) -> Result<reqwest::Response> {
         let cookies = self.auth.lock().unwrap().cookie_headers();
         let cli = if long_poll { &self.lp_http } else { &self.http };
-        let resp = http::post(cli, url, body, cookies).await?;
+        let resp = http::post(cli, url, body, cookies, user_agent).await?;
         let set: Vec<String> = resp.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok().map(String::from)).collect();
         if !set.is_empty() { self.auth.lock().unwrap().absorb_set_cookies(set.iter().map(String::as_str)); }
         Ok(resp)
